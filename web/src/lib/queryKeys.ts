@@ -1,5 +1,5 @@
 import type { QueryMeta } from '@tanstack/react-query';
-import type { SearchKind } from '@/api/search';
+import type { SearchKind, SearchPreviewTarget } from '@/api/search';
 import type { DriveMemoQuery } from '@/types/drive';
 import type { ArtifactKind } from '@/types/artifacts';
 import { targetKeyPart } from '@/lib/artifactKind';
@@ -157,6 +157,9 @@ export const queryKeys = {
     // path, not under them, so an event that reads those again never makes one.
     ensuredTarget: (wsId: string, target: { kind: ArtifactKind; path: string }) =>
       [...queryKeys.artifacts.all, 'ensured', wsId, targetKeyPart(target)],
+    // A Drive file's link, by the file's entry id.
+    allDriveLinks: ['artifacts', 'drive-link'],
+    driveLink:   (entryId: string) => [...queryKeys.artifacts.allDriveLinks, entryId],
     allDetails:  ['artifacts', 'detail'],
     detail:      (artifactId: string) => [...queryKeys.artifacts.allDetails, artifactId],
     versions:    (artifactId: string) => [...queryKeys.artifacts.all, 'versions', artifactId],
@@ -315,11 +318,13 @@ export const queryKeys = {
     // so a rename, archive or delete rereads the results already on screen.
     searchAll:   () => [...queryKeys.threads.all, 'search'],
     // `workspaceId` / `threadId` narrow it to one workspace or one thread.
-    search:      (params: { q: string; kinds?: SearchKind | readonly SearchKind[]; limit: number; paged?: boolean; workspaceId?: string; threadId?: string }) =>
+    search:      (params: { q: string; kinds?: SearchKind | readonly SearchKind[]; limit: number; paged?: boolean; workspaceId?: string; threadId?: string; since?: string; until?: string }) =>
       [...queryKeys.threads.searchAll(), params],
-    // One turn as the palette's preview shows it; null is the newest turn.
-    searchPreview: (threadId: string, turnIndex: number | null) =>
-      [...queryKeys.threads.searchAll(), 'preview', threadId, turnIndex],
+    // Every turn of one thread that matches, for the thread's find bar.
+    find:        (threadId: string, q: string) => [...queryKeys.threads.searchAll(), 'find', threadId, q],
+    // What the palette's preview shows of a row.
+    searchPreview: (target: SearchPreviewTarget) =>
+      [...queryKeys.threads.searchAll(), 'preview', target],
     // The thread's public link: whether it is shared, its URL, what visitors
     // may open. The chat header and every share panel read this one entry.
     share:       (threadId: string) => [...queryKeys.threads.all, 'share', threadId],
@@ -394,6 +399,9 @@ export const queryKeys = {
     workspace: (wsId: string) => [...queryKeys.mcp.all, 'workspace', wsId],
     // Discovered tool snapshot for one catalog server (the detail view).
     serverTools: (name: string) => [...queryKeys.mcp.all, 'serverTools', name],
+    // A connector's own page, one entry for every result it draws. By the
+    // server as well as its name, which the user may give to another.
+    appPage: (wsId: string, name: string, connector: string, uri: string) => [...queryKeys.mcp.all, 'appPage', wsId, name, connector, uri],
     // A builtin's tools, read from the frozen process registry. Its own family
     // rather than a child of `builtins()`: schemas are fixed for the process
     // lifetime, so a toggle there has nothing to tell this.
@@ -544,6 +552,9 @@ export const queryKeys = {
     // Open comments and unread answers per file, for the list markers. Apart
     // from the space too: a comment event names the owner's Home, not a space,
     // so it reads every space's again by `commentCountsAll`.
+    // The files of a space shared by link, which its rows mark.
+    linksAll: ['drive', 'links'],
+    links:    (space: string) => [...queryKeys.drive.linksAll, space],
     commentCountsAll: ['drive', 'comment-counts'],
     commentCounts: (space: string) => [...queryKeys.drive.commentCountsAll, space],
     // An HTML file's text with a page bridge in its head, fixed by its bytes'
@@ -602,7 +613,9 @@ export const queryKeys = {
     all:    ['orders'],
     lists:  () => [...queryKeys.orders.all, 'list'],
     any:    () => [...queryKeys.orders.all, 'any'],
-    list:   (filters: Record<string, string | string[]>) => [...queryKeys.orders.lists(), filters],
+    list:   (filters: Record<string, string>) => [...queryKeys.orders.lists(), filters],
+    /** Under the lists: whatever leaves those a row short can add a filter value. */
+    facets: () => [...queryKeys.orders.lists(), 'facets'],
     detail: (attemptId: string) => [...queryKeys.orders.all, 'detail', attemptId],
   },
   // One family so a mutation invalidates the list, every run history and the

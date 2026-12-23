@@ -143,6 +143,13 @@ export interface ComposerDraft {
   files: ReadyAttachment[];
   mentions: MentionedFile[];
   commands: SlashCommand[];
+  /** The cards in its deck. */
+  widgetSnapshots?: WidgetContextSnapshot[];
+}
+
+/** A draft on its way back to the box, whose files may have to upload again. */
+export interface ReturnedDraft extends Omit<ComposerDraft, 'files'> {
+  files: HeldFile[];
 }
 
 /**

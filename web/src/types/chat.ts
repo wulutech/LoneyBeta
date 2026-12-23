@@ -704,13 +704,15 @@ export type UserMessage = {
    *  projectTurns). A paged transcript starts mid-thread, so position alone
    *  cannot name the turn. */
   turnIndex?: number;
+  /** Run identified by replay or a stream attach, used only to verify turn links. */
+  replayRunId?: string;
   attachments?: Attachment[];
   /**
    * Widget context snapshots attached to this message. Rendered as inline
    * chip cards below the user bubble (like attachments) and forwarded to the
    * backend via `additional_context`.
    */
-  widgetSnapshots?: import('@/lib/chatContext/contextSnapshot').WidgetContextSnapshot[];
+  widgetSnapshots?: import('@/lib/chatContext/contextSnapshot').SentCard[];
   /**
    * Regions and price levels a message picked on a chart carried, read back
    * from its turn's query metadata and drawn as read-only cards below the
@@ -781,6 +783,8 @@ export type AssistantMessage = {
   isHistory?: boolean;
   /** The backend turn this bubble belongs to (see UserMessage.turnIndex). */
   turnIndex?: number;
+  /** Run identified by replay or a stream attach, used only to verify turn links. */
+  replayRunId?: string;
   /** The bubble a reconnect's bubble continues: where the same run's stream
    *  was writing when it dropped (`session/stream/continuedBubbles.ts`). */
   continues?: string;

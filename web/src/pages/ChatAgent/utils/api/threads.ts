@@ -41,6 +41,8 @@ export async function createThreadWithTitle(opts: {
   /** Lets title generation resolve relative dates ("today") on the user's
    *  wall clock; the server reads UTC without it. */
   timezone?: string;
+  /** The model the first message goes to, null for the account's default. */
+  llmModel?: string | null;
   /** Left out, the thread stores no value and follows the owner's default. */
   subagentsAllowed?: boolean;
   /** In a shared workspace, start the thread shared with everyone there;
@@ -53,7 +55,7 @@ export async function createThreadWithTitle(opts: {
   timeoutMs?: number;
 }): Promise<ThreadCreatedInfo> {
   const {
-    workspaceId, firstQuery, title, platform, timezone, subagentsAllowed, reasoningEffort, fastMode, sharedWithWorkspace,
+    workspaceId, firstQuery, title, platform, timezone, llmModel, subagentsAllowed, reasoningEffort, fastMode, sharedWithWorkspace,
     timeoutMs = 8000,
   } = opts;
 
@@ -62,6 +64,7 @@ export async function createThreadWithTitle(opts: {
   if (workspaceId) body.workspace_id = workspaceId;
   if (platform) body.platform = platform;
   if (timezone) body.timezone = timezone;
+  if (llmModel !== undefined) body.llm_model = llmModel;
   if (subagentsAllowed !== undefined) body.subagents_allowed = subagentsAllowed;
   if (reasoningEffort !== undefined) body.reasoning_effort = reasoningEffort;
   if (fastMode !== undefined) body.fast_mode = fastMode;
@@ -268,11 +271,12 @@ export async function fetchCommands(threadId: string): Promise<CommandsResponse>
  *  resolved. The panel words only the first; the rest show the window alone. */
 export type ThreadContextUnavailable = 'computer_stopped' | 'no_compaction' | 'refused';
 
-/** The parts the thread's next model call sends ahead of its messages. */
+/** Parts of the current Claude Code session's prefix or the next call's prefix. */
 export type ThreadContextPart = 'system' | 'tools' | 'mcp' | 'skills' | 'memory' | 'environment';
 
-/** Tokens per part; a part may be absent. `parts` is null when they cannot
- *  be counted, and `reason` says why. */
+/** Empty parts are explicit zeros. Missing counts are unknown, including
+ *  on older servers that returned only part of the prefix.
+ *  When the breakdown is unavailable, `parts` is null and `reason` says why. */
 export interface ThreadContextResponse {
   thread_id: string;
   parts: Partial<Record<ThreadContextPart, number>> | null;

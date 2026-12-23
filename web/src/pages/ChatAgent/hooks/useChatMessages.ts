@@ -9,6 +9,7 @@ import type React from 'react';
 import { useState, useRef, useEffect, useCallback, useSyncExternalStore } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useQueryClient } from '@tanstack/react-query';
+import { takePromptSuggestion } from '@/lib/promptSuggestions';
 import { queryKeys } from '@/lib/queryKeys';
 import { holdReload } from '@/lib/reloadHolds';
 import { useHomeTimezone } from '@/hooks/useHomeTimezone';
@@ -47,13 +48,13 @@ import { invalidateNewWorkspace } from './workspaceRowActions';
 import { ensureThreadId } from '../session/threadCreation';
 export { removeStoredThreadId } from './utils/threadStorage';
 import { carriesContext, createUserMessage, createAssistantMessage, createNotificationMessage, appendMessage, updateMessage } from './utils/messageHelpers';
-import { namesStagedFiles, stagedFilesOf, type AttachmentMeta } from '../utils/fileUpload';
+import { inlinePicturesOf, namesStagedFiles, needsOwnTurn, stagedFilesOf, type AttachmentMeta } from '../utils/fileUpload';
 import { discardAttachment, freshenStaged, withRestagedFiles } from '../utils/attachmentUpload';
 import type { HitlResponseBody } from '@/types/api';
 import type { AssistantMessage, UserMessage, ChatMessage } from '@/types/chat';
 import type { ArtifactCommentsShown, ForkDividerEvent } from '@/types/api';
 import type { PreviewData } from './utils/types';
-import type { ComposerDraft } from '@/components/ui/chat-input.types';
+import type { ComposerDraft, ReturnedDraft } from '@/components/ui/chat-input.types';
 import { createRecentlySentTracker } from './utils/recentlySentTracker';
 import { onSideChatAccepted, returnedSideDrafts, rewindShared, undoReturnedShares } from './utils/sideChatBookmarks';
 import { createRequestKeyTracker, sendFingerprint, sharedSideIds, type SendOutcome } from './utils/requestKey';
@@ -87,7 +88,7 @@ import type { CardUpdater } from '../session/streamRefs';
 import { prependSubagentRuns, projectSubagentHistory } from '../session/subagents/projectHistory';
 import { createSubagentMuxController, getTaskIdFromEvent } from '../session/subagents/muxSink';
 import { sendTaskInstruction } from '../session/subagents/sendTaskInstruction';
-import { loadConversationHistory as replayConversationHistory } from '../session/history/replayHistory';
+import { dropReplayedSend, loadConversationHistory as replayConversationHistory } from '../session/history/replayHistory';
 import { createHistoryWindow } from '../session/history/historyWindow';
 import { createOlderHistory, type HoldPlace } from '../session/history/olderHistory';
 import { currentScreenBudget } from '../session/history/pageBudget';
@@ -349,7 +350,7 @@ export function useChatMessages(
   const [returnedEdit, setReturnedEdit] = useState<string | null>(null);
   const clearReturnedEdit = useCallback(() => setReturnedEdit(null), []);
   // A send the server did not keep, as the composer held it (`returnsUnsent`).
-  const [returnedDraft, setReturnedDraft] = useState<ComposerDraft | null>(null);
+  const [returnedDraft, setReturnedDraft] = useState<ReturnedDraft | null>(null);
   const clearReturnedDraft = useCallback(() => setReturnedDraft(null), []);
   // HITL (Human-in-the-Loop) interrupt state
   const [pendingInterrupt, setPendingInterrupt] = useState<PendingInterrupt | null>(null);
@@ -1445,6 +1446,7 @@ export function useChatMessages(
       const counted = status.token_totals;
       setTokenUsage((prev) => (counted ? withServerTotals(prev, counted) : withoutServerTotals(prev)));
       setNextSummary(status.next_summary ?? null);
+      takePromptSuggestion(threadId, status.prompt_suggestion, snapshotAtMs);
 
       // Capture share status from workflow status response
       if (status.is_shared !== undefined) {
@@ -1458,7 +1460,7 @@ export function useChatMessages(
       // blanket completion of inline subagent cards: each is born with its real
       // status from the replayed task-artifact stamp, and one would clobber a
       // legitimately 'cancelled' card.
-      const pendingSteers = (status.pending_steers ?? []).filter((p) => p.content || p.artifact_comments);
+      const pendingSteers = (status.pending_steers ?? []).filter((p) => p.content || p.artifact_comments || p.widget_contexts?.length);
       const pendingKeys = new Set(pendingSteers.map((p) => p.request_key).filter((key): key is string => !!key));
       const settleEndedRun = (ok: boolean) => {
         if (cancelled || sessionEpochRef.current !== sessionEpochAtStart) return;
@@ -1509,6 +1511,7 @@ export function useChatMessages(
                   ...(turn !== null && turn >= 0 ? { turnIndex: turn } : {}),
                   ...(p.request_key ? { requestKey: p.request_key } : {}),
                   ...(shown ? { artifactComments: shown } : {}),
+                  ...(p.widget_contexts?.length ? { widgetSnapshots: p.widget_contexts } : {}),
                   ...(sender ? { sender } : {}),
                 };
               });
@@ -2077,13 +2080,22 @@ export function useChatMessages(
     if (drop.size > 0) setMessages((prev) => prev.filter((m) => !drop.has(m.id as string)));
     // One handoff preserves the order of plain and chip-bearing steers.
     if (!drafts.length && texts.length) giveBackSteering(texts.join('\n'));
-    const files = unsent.flatMap((u) => (u.modelOptions?.draft ? [] : stagedFilesOf(u.additionalContext, u.attachmentMeta)));
-    if (drafts.length > 0 || files.length > 0) {
+    // The box's draft has its files, but not a picture its host sent beside them.
+    const files = unsent.flatMap((u) => [
+      ...(u.modelOptions?.draft ? [] : stagedFilesOf(u.additionalContext, u.attachmentMeta)),
+      ...inlinePicturesOf(u.attachmentMeta),
+    ]);
+    const cards = [
+      ...restore.flatMap((s) => s.widget_contexts ?? []),
+      ...unsent.flatMap((u) => u.modelOptions?.widgetSnapshots ?? []),
+    ];
+    if (drafts.length > 0 || files.length > 0 || cards.length > 0) {
       setReturnedDraft((prev) => ({
         text: [prev?.text, ...(drafts.length ? texts : [])].filter(Boolean).join('\n'),
         files: [...(prev?.files ?? []), ...drafts.flatMap((d) => d.files), ...files],
         mentions: [...(prev?.mentions ?? []), ...drafts.flatMap((d) => d.mentions)],
         commands: [...(prev?.commands ?? []), ...drafts.flatMap((d) => d.commands)],
+        widgetSnapshots: cards.length > 0 ? [...(prev?.widgetSnapshots ?? []), ...cards] : prev?.widgetSnapshots,
       }));
     }
   };
@@ -2161,7 +2173,7 @@ export function useChatMessages(
     // answer was lost reuses the key and dedups against the accepted copy.
     // Other steers can be waiting on their answers too, and each keeps its own
     // key for its own re-send.
-    const requestKey = requestKeys.take(sendFingerprint(threadId, message, commentSend, modelOptions.draft), {
+    const requestKey = requestKeys.take(sendFingerprint(threadId, message, commentSend, modelOptions.draft, widgetSnapshots), {
       alongside: true, key: resend.requestKey, comments: artifactComments,
       sideIds: sharedSideIds(modelOptions.draft), shareDraft: modelOptions.draft,
       onAccepted: onSideChatAccepted(threadId, modelOptions.draft, steeredTurn, true, queuedShares),
@@ -2343,7 +2355,7 @@ export function useChatMessages(
    * A message sent while refused steers wait to go out joins them, behind the
    * last: the first of them opens the next turn, and steered into that turn
    * this one would reach the model ahead of the others, typed before it. So
-   * does one naming staged files while a turn runs, which a steer cannot
+   * does one with files or a picture while a turn runs, which a steer cannot
    * carry: it opens the next turn itself.
    */
   const queueBehindRefused = (
@@ -2355,7 +2367,7 @@ export function useChatMessages(
   ): void => {
     // Parked with the others, it holds its comments until it goes out.
     const requestKey = requestKeys.take(
-      sendFingerprint(threadId, message, commentSendOf(modelOptions.artifactComments), modelOptions.draft),
+      sendFingerprint(threadId, message, commentSendOf(modelOptions.artifactComments), modelOptions.draft, modelOptions.widgetSnapshots),
       { alongside: true, key, comments: modelOptions.artifactComments, sideIds: sharedSideIds(modelOptions.draft) },
     );
     const waiting: ChatMessage = {
@@ -2523,7 +2535,7 @@ export function useChatMessages(
       }
       // Alongside, as a steer's: whether the send it becomes drops the
       // others' keys is the flush's to decide.
-      const requestKey = requestKeys.take(sendFingerprint(threadId, message, commentSend, draft), { alongside: true, comments: artifactComments, sideIds: sharedSideIds(draft) });
+      const requestKey = requestKeys.take(sendFingerprint(threadId, message, commentSend, draft, widgetSnapshots), { alongside: true, comments: artifactComments, sideIds: sharedSideIds(draft) });
       // The subagents setting stays behind: compaction only runs on a thread
       // that exists, whose row a flip made since has already PATCHed, and the
       // value captured now would store over that flip when the send flushes.
@@ -2552,11 +2564,11 @@ export function useChatMessages(
       return;
     }
 
-    // A steer reaches the running turn as its text alone, so the server
-    // refuses one naming staged files. Such a send waits instead and opens
-    // the next turn, as a refused steer does, behind any sent before it; a
-    // stop gives its files back to the composer with its text.
-    if (isLoading && namesStagedFiles(additionalContext)) {
+    // A steer reaches the running turn as text, so a send that needs more
+    // (`needsOwnTurn`) waits instead and opens the next turn, as a refused
+    // steer does, behind any sent before it; a stop gives it back to the
+    // composer.
+    if (isLoading && needsOwnTurn(additionalContext)) {
       queueBehindRefused(message, additionalContext, attachmentMeta, { model, reasoningEffort, fastMode, widgetSnapshots, subagentsAllowed, reasoningEffortOverride, fastModeOverride, artifactComments, keepFullContext, packContext, draft }, resend);
       tookIn(threadId);
       return;
@@ -2608,7 +2620,7 @@ export function useChatMessages(
         recorded = true;
         receipt(...args);
       };
-      return requestKeys.take(sendFingerprint(tid, message, commentSend, draft), {
+      return requestKeys.take(sendFingerprint(tid, message, commentSend, draft, widgetSnapshots), {
         key: resend.requestKey, comments: artifactComments, onAccepted: accepted, sideIds, shareDraft: draft,
       });
     };
@@ -2620,12 +2632,13 @@ export function useChatMessages(
       setThreadModels(prev => prev.includes(model) ? prev : [...prev, model]);
     }
 
-    // Add user message after history messages
+    // An in-flight replay still needs to insert older turns before this send.
+    const overlapsHistory = historyLoadingRef.current;
     if (userMessage) {
       setMessages((prev) => {
         const newMessages = appendMessage(prev,userMessage);
         // Update new messages start index if this is the first new message
-        if (newMessagesStartIndexRef.current === prev.length) {
+        if (!overlapsHistory && newMessagesStartIndexRef.current === prev.length) {
           newMessagesStartIndexRef.current = newMessages.length;
         }
         return newMessages;
@@ -2671,8 +2684,7 @@ export function useChatMessages(
     // Add assistant message after history messages
     setMessages((prev) => {
       const newMessages = appendMessage(prev,assistantMessage);
-      // Update new messages start index
-      newMessagesStartIndexRef.current = newMessages.length;
+      if (!overlapsHistory) newMessagesStartIndexRef.current = newMessages.length;
       return newMessages;
     });
     currentMessageRef.current = assistantMessageId;
@@ -2688,6 +2700,7 @@ export function useChatMessages(
       title: threadTitle,
       platform,
       timezone: userTimezone,
+      llmModel: model || undefined,
       subagentsAllowed,
       reasoningEffortOverride,
       fastModeOverride,
@@ -2739,7 +2752,10 @@ export function useChatMessages(
         // Only a run of this send's own spends what the hint said, and its
         // closing frame says what the next send summarizes. A send refused or
         // lost before that, or steered into another run, leaves both standing.
-        if (event.event === 'metadata' && !isSubagentEvent(event)) spendNextSummary();
+        if (event.event === 'metadata' && !isSubagentEvent(event)) {
+          if (overlapsHistory && userMessage && event.run_id) dropReplayedSend(runtime, event.run_id, userMessage.id);
+          spendNextSummary();
+        }
         processStreamFrame(event);
       };
 
@@ -3483,10 +3499,11 @@ export function useChatMessages(
     // refusal that needs the turn's input sent again gives back to the
     // composer. A request that carries its own text, or a reply to an answered
     // pause, was asked by something else.
-    const asked = !message && before?.role === 'user' && !isSteeringUserMessage(before)
+    const retainedOpener = !message && before?.role === 'user' && !isSteeringUserMessage(before)
       && projected[truncateIndex - 1]?.turnIndex === turnIndex
-      ? before.content
+      ? before
       : null;
+    const asked = retainedOpener?.content ?? null;
     // A fork cut turns the server still holds, so a refused one puts them
     // back, its resends included. A retry replaced only its own reply, which
     // shows the refusal as before, unless the chat changed under it, the
@@ -3527,10 +3544,18 @@ export function useChatMessages(
         if (forkFromTurn !== null && !refusalFrame && event.run_id && !isSubagentEvent(event)
           && (event.event === 'error' || event.event === 'retry')) request.onAccepted?.();
         admission?.observe(event);
-        if (event.event === 'metadata' && !isSubagentEvent(event)) runFrameSeen = true;
+        if (event.event === 'metadata' && !isSubagentEvent(event)) {
+          runFrameSeen = true;
+          spendNextSummary();
+          // Regenerate and retry can keep a replayed question. Only the
+          // accepted replacement run can take over its turn link.
+          const runId = event.run_id;
+          if (retainedOpener?.isHistory && runId && event.turn_index === turnIndex) {
+            setMessages((prev) => updateMessage(prev, retainedOpener.id, (m) =>
+              m === retainedOpener ? { ...m, replayRunId: runId } : m));
+          }
+        }
         if (event.event === 'metadata' || event.event === 'steering_accepted') requestKeys.settle(requestKey, 'accepted', event.turn_index, event.event === 'steering_accepted');
-        // As for a send: the hint goes once the run this request starts does.
-        if (event.event === 'metadata' && !isSubagentEvent(event)) spendNextSummary();
         processStreamFrame(event);
       };
 

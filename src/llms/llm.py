@@ -1,6 +1,5 @@
 import copy
-import functools
-import inspect
+import importlib
 import logging
 import os
 import json
@@ -16,7 +15,7 @@ from langchain_deepseek import ChatDeepSeek
 from langchain_qwq import ChatQwen
 
 from . import claude_code, env_isolation
-from .endpoints import anthropic_sdk_base_url, is_official_openai_endpoint
+from .endpoints import anthropic_sdk_base_url, is_official_openai_endpoint, same_endpoint
 from .model_spec import (
     ModelSpec,
     canonical_reasoning_efforts,
@@ -525,13 +524,13 @@ class ModelConfig:
 
 _UNSET = object()  # Sentinel to distinguish "no override" from "override to None"
 
-# How long an OpenAI-SDK stream may go without a chunk before the call fails.
-# The SDK's own default is 120s, and a model can be silent that long while it
-# writes one large tool call whose arguments its provider does not stream, so
-# real calls failed at it, and failed again on every retry. 600s matches the
-# read timeout, which keepalive frames reset and so cannot catch this alone.
-# It bounds the wait for the first chunk too, so a timeout is retried once
-# rather than the full count (``is_stalled_stream``).
+# How long a stream may go without a chunk before the call fails.
+# langchain-openai and langchain-anthropic default to 120s, and a model can be
+# silent that long while it writes one large tool call whose arguments its
+# provider does not stream, so real calls failed at it, and failed again on
+# every retry. 600s matches the read timeout, which keepalive frames reset and
+# so cannot catch this alone. It bounds the wait for the first chunk too, so a
+# timeout is retried once rather than the full count (``is_stalled_stream``).
 STREAM_CHUNK_TIMEOUT_S = 600.0
 
 
@@ -581,6 +580,15 @@ ENDPOINT_PARAM_KEYS = (
     "anthropic_api_url",
     "client_options",
 )
+
+# Where a client keeps the endpoint it settled on.
+_CLIENT_ENDPOINT_FIELDS = ("anthropic_api_url", "openai_api_base", "openrouter_api_base", "base_url")
+
+# Where an SDK goes for a provider that declares no endpoint.
+_SDK_DEFAULT_BASE_URLS = {
+    "anthropic": env_isolation.ANTHROPIC_DEFAULT_BASE_URL,
+    "gemini": env_isolation.GEMINI_DEFAULT_BASE_URL,
+}
 
 # Constructor keys that choose how a client connects: a proxy, an http client,
 # a prebuilt SDK client. A client held to an egress transport drops them, since
@@ -955,7 +963,7 @@ class LLM:
         client.metadata = {
             **existing,
             "billing_type": billing_type,
-            "provider_route": self._provider_route(),
+            "provider_route": self._provider_route(client),
             "manifest_model": self.custom_model_name,
             "pricing_model_id": self.model,
             "pricing_provider": self.provider,
@@ -978,7 +986,7 @@ class LLM:
 
         return client
 
-    def _provider_route(self) -> str:
+    def _provider_route(self, client: Any) -> str:
         """Identity of the upstream this client actually reaches.
 
         The provider key alone is not that identity. BYOK can repoint a built-in
@@ -987,10 +995,20 @@ class LLM:
         both keep ``provider`` while changing the upstream. Since a reasoning
         signature is only verifiable by the endpoint that minted it, an
         off-manifest ``base_url`` is qualified into the route so it gets its own
-        lineage instead of inheriting the manifest route's trust.
+        lineage instead of inheriting the manifest route's trust. Where a
+        model's ``parameters`` name one too, the client says which it took:
+        SDKs differ on that, and some spellings they ignore.
         """
-        if self.base_url != self.provider_info.get("base_url"):
-            return f"{self.provider}{ROUTE_ENDPOINT_SEP}{self.base_url}"
+        base_url = self.base_url
+        if any(level.get(key) for _, level in param_levels(self.parameters) for key in ENDPOINT_PARAM_KEYS):
+            named = next((url for field in _CLIENT_ENDPOINT_FIELDS if (url := getattr(client, field, None))), None)
+            if isinstance(named, Mapping):  # Gemini's client_options
+                named = named.get("api_endpoint")
+            # Naming the endpoint the client would use anyway moves nothing.
+            if named and not same_endpoint(named, base_url or _SDK_DEFAULT_BASE_URLS.get(self.sdk)):
+                base_url = named
+        if base_url != self.provider_info.get("base_url"):
+            return f"{self.provider}{ROUTE_ENDPOINT_SEP}{base_url}"
         return self.provider
 
     def _resolve_api_key(self) -> str:
@@ -1019,16 +1037,15 @@ class LLM:
         transport = self.egress_transport(family)
         # Redirects are not followed: no model API needs one, and a hop is one
         # more connection for an endpoint to choose.
-        if family == "openai":
-            import openai
-
-            # Explicitly, or the field falls back to OPENAI_PROXY, which
-            # ChatOpenAI refuses beside a client of its own.
-            params["openai_proxy"] = None
-            params["http_client"] = openai.DefaultHttpxClient(
+        if family in ("openai", "anthropic"):
+            sdk = importlib.import_module(family)
+            # Explicitly, or the field falls back to OPENAI_PROXY or
+            # ANTHROPIC_PROXY, which LangChain refuses beside a client of ours.
+            params[f"{family}_proxy"] = None
+            params["http_client"] = sdk.DefaultHttpxClient(
                 transport=transport, follow_redirects=False
             )
-            params["http_async_client"] = openai.DefaultAsyncHttpxClient(
+            params["http_async_client"] = sdk.DefaultAsyncHttpxClient(
                 transport=transport, follow_redirects=False
             )
         elif family == "gemini":
@@ -1041,46 +1058,6 @@ class LLM:
             params["follow_redirects"] = False
         else:
             raise ValueError(f"No egress hold for SDK family {family!r}")
-
-    def _hold_anthropic_to_egress(self, llm) -> None:
-        """Pre-seed ChatAnthropic's SDK clients with ones on the egress transport.
-
-        ChatAnthropic takes no http client: it builds each SDK client lazily in a
-        cached property from a default one. Seeding the cache is the one way in,
-        so a release that stops caching under these names is refused here rather
-        than left to dial on its own.
-        """
-        if self.egress_transport is None:
-            return
-        import anthropic
-
-        for name in ("_client", "_async_client"):
-            if not isinstance(inspect.getattr_static(type(llm), name, None), functools.cached_property):
-                raise TypeError(
-                    f"{type(llm).__name__}.{name} is not a cached property; "
-                    "the egress transport cannot be attached"
-                )
-        transport = self.egress_transport("anthropic")
-        client_params = llm._client_params
-        http_kwargs = {"timeout": client_params["timeout"]} if "timeout" in client_params else {}
-        # Not followed, as in ``_hold_params_to_egress``.
-        http_kwargs["follow_redirects"] = False
-        sync_client = anthropic.Client(
-            **client_params,
-            http_client=anthropic.DefaultHttpxClient(transport=transport, **http_kwargs),
-        )
-        async_client = anthropic.AsyncClient(
-            **client_params,
-            http_client=anthropic.DefaultAsyncHttpxClient(transport=transport, **http_kwargs),
-        )
-        if client_params.get("auth_token"):
-            # As ChatAnthropicOAuth does for its own clients: the SDK fills a
-            # None api_key from the environment, and a bearer client must not
-            # send that key alongside its token.
-            sync_client.api_key = None
-            async_client.api_key = None
-        llm.__dict__["_client"] = sync_client
-        llm.__dict__["_async_client"] = async_client
 
     def _resolve_base_url(self, param_name: str = "base_url") -> dict:
         """Resolve base URL with HOST_IP substitution. Returns dict to merge into params."""
@@ -1111,10 +1088,6 @@ class LLM:
         # Handle Response API if configured
         if self.use_response_api:
             params["output_version"] = "responses/v1"
-
-        # Enable use_previous_response_id if configured in provider
-        if self.use_previous_response_id:
-            params["use_previous_response_id"] = True
 
         # Add all parameters from llm_config
         params.update(self.parameters)
@@ -1150,8 +1123,28 @@ class LLM:
         return params
 
     def _get_openai_llm(self, cache_key: str | None = None):
-        """Get OpenAI or OpenAI-compatible LLM."""
-        return ChatOpenAI(**self._build_openai_params(cache_key))
+        """Get OpenAI or OpenAI-compatible LLM: ``ChatResponses`` for a provider
+        that opts in to raw reasoning or to continuing stored responses."""
+        params = self._build_openai_params(cache_key)
+        # The model's own word over its provider's. Taken off either way, at both
+        # levels the constructor reads: upstream's own handling of the flag
+        # continues from an id without checking it still stands for the history.
+        nested = dict(params.get("model_kwargs") or {})
+        said = [level.pop("use_previous_response_id", None) for level in (params, nested)]
+        chain = next((flag for flag in said if flag is not None), self.use_previous_response_id) is True
+        if "model_kwargs" in params:
+            params["model_kwargs"] = nested
+        raw = self.use_response_api and self.provider_info.get("raw_reasoning") is True
+        if not (chain or raw):
+            return ChatOpenAI(**params)
+
+        from src.llms.extension import ChatResponses
+
+        # Not the model's to choose here: it also picks the API, and the other
+        # forms lose the reasoning and the ids a later request is built from.
+        nested.pop("output_version", None)
+        params["output_version"] = "responses/v1"
+        return ChatResponses(**params, raw_reasoning=raw, chain_responses=chain)
 
     def _get_dashscope_llm(self, cache_key: str | None = None):
         """Get DashScope (Qwen) LLM via ``ChatDashScope`` (streamed reasoning bridge)."""
@@ -1289,6 +1282,7 @@ class LLM:
             "max_tokens": 32000,  # Default for Anthropic SDK models
             "max_retries": 5,
             "timeout": 600.0,  # 10 minutes - sufficient for long reasoning
+            "stream_chunk_timeout": STREAM_CHUNK_TIMEOUT_S,
         }
 
         # Set base URL from provider configuration if available
@@ -1322,14 +1316,13 @@ class LLM:
         if self.extra_body:
             params.setdefault("model_kwargs", {})["extra_body"] = self.extra_body
 
-        if self.egress_transport is not None:
-            _drop_connection_params(params, self.model)
-
-        # OAuth tokens (sk-ant-oat*) need Authorization: Bearer, not X-Api-Key.
-        # ChatAnthropicOAuth redirects api_key → auth_token on the underlying SDK client.
-        llm = ChatAnthropicOAuth(**params) if is_oauth else ChatAnthropic(**params)
-        self._hold_anthropic_to_egress(llm)
-        return llm
+        self._hold_params_to_egress(params, "anthropic")
+        if not is_oauth:
+            return ChatAnthropic(**params)
+        # An empty key rather than none: left out, LangChain takes
+        # ANTHROPIC_API_KEY, and the SDK refuses a client given two credentials.
+        params["auth_token"], params["api_key"] = params["api_key"], ""
+        return ChatAnthropicOAuth(**params)
 
     def _get_gemini_llm(self):
         """Get Gemini LLM."""
