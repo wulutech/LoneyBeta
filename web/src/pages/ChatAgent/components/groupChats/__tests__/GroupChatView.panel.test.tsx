@@ -43,7 +43,7 @@ vi.mock('../../chatView/usePanelFiles', () => ({
   usePanelFiles: ({ workspaceId }: { workspaceId: string }) => ({
     override: null, setOverride: vi.fn(), shownWorkspaceId: workspaceId, files: [], truncated: false, loading: false, error: null,
     refresh: vi.fn(),
-    panelAccess: { readOnly: false, singleFileMode: false, isHome: false, onReturnHome: null, returnLabel: null, filesSource: null },
+    panelOrigin: { onReturnHome: null, returnLabel: null, filesSource: null },
   }),
 }));
 vi.mock('../../useThreadRowActions', () => ({
@@ -144,6 +144,15 @@ describe('the group chat\'s workspace panel', () => {
     unmount();
     show({}, '/chat/t/g1?find=wafers&post=p-kit&comment=c2');
     await panelOpen();
+  });
+
+  it.each([
+    ['a file of its workspace', 'file=reports%2Fq3.md', { kind: 'file', path: 'reports/q3.md' }],
+    ['a file shared by link', 'drive=shared%3D1%26link%3Dchip', { kind: 'drive', loc: { shared: true, link: 'chip' } }],
+  ])('opens %s an address names beside the chat', async (_what, query, target) => {
+    show({}, `/chat/t/g1?${query}`);
+    await panelOpen();
+    expect(panel.props?.target).toMatchObject(target);
   });
 
   it('gives way to a message a search found, asking for a draft first', async () => {

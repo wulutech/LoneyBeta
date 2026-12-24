@@ -23,8 +23,8 @@ import { DEFAULT_PANEL_WIDTH, detailPanelWidth } from '../filePanel/detailWidth'
 import { panelWidthFor, panelWidthKind, readKeptWidths, saveKeptWidths, withKeptWidth, type PanelTabKind } from '../filePanel/panelWidths';
 import { usePanelAsks, usePanelLinkOpen, usePanelOpen } from './usePanelLinks';
 import { driveRouteLocation } from '../../utils/agentArtifactRouting';
-import type { DriveLocation } from '@/lib/driveLinks';
-import { useFileDeepLink } from './useFileDeepLink';
+import { DRIVE_ROUTE, type DriveLocation } from '@/lib/driveLinks';
+import { useDeepLink, useFileDeepLink } from './useFileDeepLink';
 import { useChatBrowser } from './useChatBrowser';
 import { showsLiveInStatus } from '../toolDisplayConfig';
 
@@ -417,20 +417,11 @@ export function useRightPanel({
 
   // The file panel reads the transcript through a subscription instead: a
   // tool or sources tab follows its records, and the changed-file dot the
-  // write log, without the panel rendering on every streamed chunk. Only the
-  // workspace's own folders place what it wrote, so a refreshed list of its
-  // siblings does not remake the log.
-  const dirName = folders?.dirName;
-  const previousDirNames = folders?.previousDirNames;
-  const rootDir = folders?.rootDir;
-  const otherRoots = folders?.otherRoots;
-  const writeScope = useMemo(
-    () => ({ dirName, previousDirNames, rootDir, otherRoots }),
-    [dirName, previousDirNames, rootDir, otherRoots],
-  );
+  // write log, without the panel rendering on every streamed chunk. The
+  // folders keep their identity until one changes (`useComputerFolders`).
   const collectWrites = useCallback(
-    (msgs: readonly TranscriptMessage[]) => collectWriteLog(msgs, writeScope),
-    [writeScope],
+    (msgs: readonly TranscriptMessage[]) => collectWriteLog(msgs, workspaceId, folders),
+    [workspaceId, folders],
   );
 
   // The mobile sheet's tool call comes through the lookup above, not through
@@ -442,7 +433,7 @@ export function useRightPanel({
   // needs this thread's Write/Edit paths when it resolves a reference, and a
   // memo over `messages` would rebuild on every streamed chunk.
   const getRecentWritePaths = useStableHandler(
-    () => collectRecentWritePaths(messages, writeScope),
+    (inWorkspace: string) => collectRecentWritePaths(messages, workspaceId, folders, inWorkspace),
   );
 
   // The ?file= link opens the file panel at that file. Only the visible
@@ -605,6 +596,11 @@ export function useRightPanel({
     if (loc) openInPanel({ kind: 'drive', loc });
     return loc !== null;
   }, [isMobile, offered, landInFilePanel, openInPanel]);
+
+  // The ?drive= link opens the panel at a place in the person's Drive, spelled
+  // as the Drive page's own query.
+  const openDrivePlace = useCallback((place: string) => void handleOpenAppRoute(`${DRIVE_ROUTE}?${place}`), [handleOpenAppRoute]);
+  useDeepLink('drive', isActive, openDrivePlace);
 
   // Whether the reader has a Drive, and how a thread opens, are the view's to add (ChatView).
   const linkActions = useMemo<Omit<LinkActions, 'drive' | 'openThread' | 'threads'>>(
