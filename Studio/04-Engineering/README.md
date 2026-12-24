@@ -25,6 +25,10 @@
 - 受治理下单的审批卡片、幂等、对账和 broker adapter。
 - 前端状态和 SSE/mutation 的重连一致性。
 
+## 运维入口
+
+- [Operations SOP](Operations-SOP.md)：首次启动、日常运行、观察验证、停止重启、故障恢复和交接格式。
+
 ## 测试策略
 
 仓库明确区分：

@@ -16,7 +16,7 @@
 - `01-Repository-Map/`：代码地图、模块责任、调用链和入口。
 - `02-Domain-Knowledge/`：金融、投资研究、Agent、交易、市场结构等领域知识。
 - `03-Architecture/`：系统架构、分层、数据流、并发、状态与故障模型。
-- `04-Engineering/`：技术栈、实现模式、测试策略、运维与工程边界。
+- `04-Engineering/`：技术栈、实现模式、测试策略、运维与工程边界；运行工作以 [Operations SOP](04-Engineering/Operations-SOP.md) 为入口。
 - `05-Experiments/`：可复现探针、仿真、性能测试、运行时验证和结论。
 - `06-Glossary/`：仓库专用术语、缩写和概念索引。
 - `07-Decisions/`：架构决策、权衡分析和理由记录。
