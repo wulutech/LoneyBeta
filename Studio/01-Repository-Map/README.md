@@ -38,6 +38,10 @@ LangAlpha 将长期投资研究和 agentic trading 放入一个持续工作的�
 
 ## 初始入口清单
 
+- [服务依赖与环境变量地图](Service-Dependencies.md)：从 `.env.example` 和 Docker Compose 建立基础设施、可选功能与部署增强依赖。
+- [`.env.example` 中文逐句说明](Env-Example-Chinese.md)：按变量逐项解释环境模板、默认行为和启用条件。
+- [`.env.example` 中文注释原样副本](Env-Example-Chinese-Literal.md)：只把英文注释译为中文，保留变量名、赋值、空行和分隔结构。
+
 待逐项追踪并补充证据和调用图：
 
 - `server.py`

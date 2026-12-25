@@ -29,6 +29,36 @@ import os
 _TURN_CWD_ENV = ("LANGALPHA_TURN_CWD", "PTC_TURN_CWD")
 _EXCEPTION_FILE_ENV = ("LANGALPHA_EXCEPTION_FILE", "PTC_EXCEPTION_FILE")
 
+# Matplotlib otherwise falls back to a Latin-only font and paints missing CJK
+# glyphs as boxes. Keep the fallback list broad enough for common local and
+# cloud-computer fonts; Matplotlib skips names that are not installed.
+try:
+    import matplotlib as mpl
+
+    mpl.rcParams["font.family"] = ["sans-serif"]
+    mpl.rcParams["font.sans-serif"] = [
+        "Noto Sans CJK SC",
+        "Noto Sans SC",
+        "Source Han Sans SC",
+        "Microsoft YaHei",
+        "PingFang SC",
+        "Heiti SC",
+        "STHeiti",
+        "SimHei",
+        "WenQuanYi Zen Hei",
+        "Noto Sans CJK TC",
+        "Microsoft JhengHei",
+        "PingFang TC",
+        "Noto Sans CJK JP",
+        "Yu Gothic",
+        "Noto Sans CJK KR",
+        "Malgun Gothic",
+        "DejaVu Sans",
+    ]
+    mpl.rcParams["axes.unicode_minus"] = False
+except (ImportError, RuntimeError):
+    pass
+
 _target = os.environ.get(_TURN_CWD_ENV[0]) or os.environ.get(_TURN_CWD_ENV[1])
 if _target:
     try:

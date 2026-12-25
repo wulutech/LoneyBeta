@@ -210,6 +210,12 @@ class TestTheCallId:
 class TestTheShippedModule:
     """The env var only moves a process if ``site`` imports the module that reads it."""
 
+    def test_the_shipped_module_configures_cjk_font_fallbacks(self):
+        source = _TURN_CWD_SOURCE.read_text()
+        assert "Noto Sans CJK SC" in source
+        assert "Microsoft YaHei" in source
+        assert "font.sans-serif" in source
+
     @pytest.mark.asyncio
     async def test_it_ships_into_the_directory_site_imports_from(
         self, sandbox, runtime

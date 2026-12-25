@@ -300,7 +300,7 @@ def package_requirements(groups: frozenset[str] | None) -> tuple[str, ...]:
     return tuple(p for p in _PACKAGES if _distribution(p) not in left_out)
 
 
-RECIPE_REVISION = 2
+RECIPE_REVISION = 3
 
 
 def recipe_hash(groups: frozenset[str] | None = None, *, bundle: str = "") -> str:
@@ -883,23 +883,34 @@ if [ -n "$from" ]; then
 fi
 
 setup_browsers
-if [ "$(uname -s)" = Darwin ]; then
-  phase fonts
-  # matplotlib 3.11 lists a Mac's fonts with system_profiler, which returns
-  # none on macOS 27, and then cannot be imported. Its font cache, built here
-  # from the font folders instead, spares it the call. Rebuilt every install,
-  # so a new matplotlib never reads an older one's.
-  rm -f "{p.matplotlib}"/fontlist-*.json
-  MPLCONFIGDIR="{p.matplotlib}" "{p.venv_bin}/python" -c '
-import subprocess
-run = subprocess.check_output
-def check_output(args, *a, **k):
+phase fonts
+# Configure CJK fallback fonts for every SSH computer, then rebuild
+# matplotlib's cache. Matplotlib 3.11 may call system_profiler on macOS,
+# which can return no fonts on macOS 27; build the cache from font folders.
+if [ "$(uname -s)" = Darwin ]; then rm -f "{p.matplotlib}"/fontlist-*.json; fi
+MPLCONFIGDIR="{p.matplotlib}" "{p.venv_bin}/python" -c '
+import os
+import matplotlib as mpl
+mpl_dir = mpl.get_configdir()
+os.makedirs(mpl_dir, exist_ok=True)
+open(os.path.join(mpl_dir, "matplotlibrc"), "w", encoding="utf-8").write(
+    "font.family: sans-serif\n"
+    "font.sans-serif: Noto Sans CJK SC, Noto Sans SC, Source Han Sans SC, Microsoft YaHei, "
+    "PingFang SC, Heiti SC, STHeiti, SimHei, WenQuanYi Zen Hei, "
+    "Noto Sans CJK TC, Microsoft JhengHei, PingFang TC, "
+    "Noto Sans CJK JP, Yu Gothic, Noto Sans CJK KR, Malgun Gothic, DejaVu Sans\n"
+    "axes.unicode_minus: False\n"
+)
+if os.uname().sysname == "Darwin":
+  import subprocess
+  run = subprocess.check_output
+  def check_output(args, *a, **k):
     if list(args[:1]) == ["system_profiler"]:
-        raise OSError("not used")
+      raise OSError("not used")
     return run(args, *a, **k)
-subprocess.check_output = check_output
-import matplotlib.font_manager' || echo "The matplotlib font cache was not built." >&2
-fi
+  subprocess.check_output = check_output
+import matplotlib.font_manager
+matplotlib.font_manager._load_fontmanager(try_read_cache=False)' || echo "The matplotlib font cache was not built." >&2
 
 {f'"{p.bin}/uv" pip check --python "{p.venv_bin}/python" && healthy "$R" || exit 1' if plan else ""}
 {receipt}
