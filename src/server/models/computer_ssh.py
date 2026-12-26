@@ -403,6 +403,24 @@ class ComputerSSHHealth(BaseModel):
     )
 
 
+class ComputerSSHRuntimeNote(BaseModel):
+    """A Python update the machine could not take, so the computer runs on
+    the environment it had."""
+
+    # A string, so a kind only a newer build knows, rolled back past, reads as other.
+    kind: str = Field(
+        description=(
+            "packages (some the user added could not move along), space (too "
+            "little free on the disk), or other, as one not known here reads"
+        )
+    )
+    packages: List[str] = Field(default_factory=list, description="With packages: which")
+    reason: str = Field("", description="What stood in the way, as far as known")
+    at: datetime = Field(
+        description="When it was last tried; a start tries again once a day has passed"
+    )
+
+
 class ComputerSSHInfo(BaseModel):
     """Where an ssh computer's machine is, as its owner entered it."""
 
@@ -461,6 +479,31 @@ class ComputerSSHInfo(BaseModel):
             "those (on a Mac, the desktop app)"
         ),
     )
+    helper_install: Optional[Literal["standalone", "package"]] = Field(
+        None,
+        description=(
+            "How a Linux machine's helper was installed: by the standalone installer "
+            "or as an APT package; null elsewhere, and until it was looked at"
+        ),
+    )
+    helper_auto_update: Optional[bool] = Field(
+        None,
+        description=(
+            "Whether a standalone helper is updated by this server on its own; null for "
+            "any other, which its app or package manager updates"
+        ),
+    )
+    helper_newer: Optional[str] = Field(
+        None,
+        description="The Linux helper version this server has, when newer than the machine's",
+    )
+    helper_update_failed: bool = Field(
+        False,
+        description=(
+            "The last update of a standalone helper did not work, so it stays on the "
+            "version before; tried again once a day"
+        ),
+    )
     helper: bool = Field(
         False,
         description=(
@@ -487,6 +530,9 @@ class ComputerSSHInfo(BaseModel):
     cpu: Optional[str] = Field(None, description="The processor as the system names it")
     cores: Optional[int] = None
     memory_bytes: Optional[int] = None
+    runtime_note: Optional[ComputerSSHRuntimeNote] = Field(
+        None, description="A Python update that did not install; null when there is none"
+    )
     key_line_note: Optional[str] = Field(
         None,
         description=(
@@ -502,6 +548,15 @@ class ComputerSSHKeepAwakeRequest(BaseModel):
         description=(
             "Whether the machine is kept awake while plugged in, so the agent can reach it; "
             "a machine's choice, shared by every computer on it, and sent to its helper at once"
+        )
+    )
+
+
+class ComputerSSHHelperUpdatesRequest(BaseModel):
+    auto_update: bool = Field(
+        description=(
+            "Whether this server updates the machine's standalone Linux helper on its "
+            "own; a machine's choice, shared by every computer on it"
         )
     )
 

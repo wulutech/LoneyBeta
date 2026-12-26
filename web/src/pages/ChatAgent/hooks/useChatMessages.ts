@@ -722,12 +722,25 @@ export function useChatMessages(
   // Persistent subagent state refs — survives across turns so resumed subagents
   // retain messages from previous runs. Keyed by taskId (e.g., "task:k7Xm2p").
   const subagentStateRefsRef = useRef<Record<string, TaskRefs>>({});
+  // Per-task running total of token usage. Backend emits per-call deltas via
+  // `context_window/token_usage` events; we sum here. The ref is the source
+  // of truth for accumulation; SubagentData.tokenUsage is overwritten with
+  // the running total on each update so the projection in ChatView reads it
+  // without needing direct ref access. Reconnect during an active subagent
+  // can double-count (event replay) — acceptable for a UI display surface.
+  const subagentTokenUsageRef = useRef<Record<string, SubagentTokenUsage>>({});
+  // Tasks a live stream is writing, and the outcome one closed with here.
+  const isTaskLive = (agentId: string) => muxOpenTaskIds().has(agentId.replace(/^task:/, ''));
+  const liveOutcome = (agentId: string) => terminalTaskOutcomesRef.current.get(agentId.replace(/^task:/, ''));
   // Replayed per-task transcripts and the tool-call id to task id index. A
   // publish applies the queued chunks first, like any write that is not one.
   const {
     store: subagentHistory, entries: subagentHistoryEntries, resolveSubagentIdToAgentId, getSubagentHistory, hydrateTaskTranscript,
     getTaskRuns, putTaskRun,
-  } = useSubagentHistory(liveMessages.flush, { t, threadId, subagentStateRefsRef });
+  } = useSubagentHistory(liveMessages.flush, {
+    t, threadId, subagentStateRefsRef, subagentTokenUsageRef, updateSubagentCard,
+    isStreamed: (agentId) => isTaskLive(agentId) || !!liveOutcome(agentId),
+  });
   // An instruction the user sends a running subagent, bound to the
   // transcripts its stream writes.
   const sendSubagentInstruction = (tid: string, agentId: string, content: string) =>
@@ -761,14 +774,6 @@ export function useChatMessages(
     }
     return refs;
   };
-
-  // Per-task running total of token usage. Backend emits per-call deltas via
-  // `context_window/token_usage` events; we sum here. The ref is the source
-  // of truth for accumulation; SubagentData.tokenUsage is overwritten with
-  // the running total on each update so the projection in ChatView reads it
-  // without needing direct ref access. Reconnect during an active subagent
-  // can double-count (event replay) — acceptable for a UI display surface.
-  const subagentTokenUsageRef = useRef<Record<string, SubagentTokenUsage>>({});
 
   // During history load: queue task tool call IDs until the matching artifact 'spawned' event drains them
   const historyPendingTaskToolCallIdsRef = useRef<string[]>([]);
@@ -1143,8 +1148,8 @@ export function useChatMessages(
   };
 
   /** Older pages, put above the transcript as the reader scrolls up
-   *  (`load`, under the view's `place`) and behind first paint while a newest
-   *  load cut short on its bytes is owed more (`backfill`): session/history/
+   *  (`load`, under the view's `place`) and behind first paint until a page's turns
+   *  are in (`backfill`): session/history/
    *  olderHistory, bound at each call to the runtime of the latest render. */
   const olderHistory = () => createOlderHistory({
     window: historyWindow,
@@ -1152,8 +1157,8 @@ export function useChatMessages(
     threadId: () => threadIdRef.current,
     projectSubagentHistory: (byTaskId) => projectSubagentHistory(runtime, byTaskId),
     prependSubagentRuns: (agentId, runs) => prependSubagentRuns(runtime, agentId, runs),
-    isTaskLive: (agentId) => muxOpenTaskIds().has(agentId.replace(/^task:/, '')),
-    liveOutcome: (agentId) => terminalTaskOutcomesRef.current.get(agentId.replace(/^task:/, '')),
+    isTaskLive,
+    liveOutcome,
   });
   const loadOlderHistory = useStableHandler((place?: HoldPlace, reachTo?: number) => olderHistory().load(place, reachTo));
   const backfillOlderHistory = useStableHandler((place?: HoldPlace) =>
@@ -2278,7 +2283,7 @@ export function useChatMessages(
       // sent. A load clears the banner as it starts, so the refusal is
       // carried past the next one: a reload may be waiting on this answer,
       // or asked for and yet to run.
-      const banner = meetRefusal(err).banner ?? 'Failed to send message';
+      const banner = meetRefusal(err).banner ?? t('chatView:chat.sendFailed');
       refusalAfterReloadRef.current = { epoch: sessionEpochRef.current, banner };
       ended = { refused: banner, awaitingDelivery: !refused };
       // Update user message to show steering failure. A stream end or a
@@ -2886,7 +2891,7 @@ export function useChatMessages(
           } else {
             setMessages((prev) =>
               updateMessage(prev, assistantMessageId, (msg) =>
-                failAssistantMessage(msg, { message: 'Failed to send message. Please try again.' }))
+                failAssistantMessage(msg, { message: t('chatView:chat.sendFailedRetry') }))
             );
           }
         } finally {
@@ -3180,8 +3185,7 @@ export function useChatMessages(
         const info = (errObj.rateLimitInfo ||
           errObj.errorInfo ||
           {}) as Record<string, unknown>;
-        const platformUrl = (import.meta.env.VITE_PLATFORM_URL as string | undefined) || '/account';
-        setMessageError(buildRateLimitError(info, platformUrl));
+        setMessageError(buildRateLimitError(info, t));
         setMessages((prev) =>
           updateMessage(prev, assistantMessageId, (msg) => finalizeAssistantMessage(msg, wasInterruptedRef.current ? 'paused' : 'completed'))
         );
@@ -3191,7 +3195,7 @@ export function useChatMessages(
         if (banner !== null) setMessageError(banner);
         setMessages((prev) =>
           updateMessage(prev, assistantMessageId, (msg) =>
-            failAssistantMessage(msg, { message: 'Failed to resume this turn. Please try again.' }))
+            failAssistantMessage(msg, { message: t('chatView:chat.resumeFailedRetry') }))
         );
       }
     } finally {
@@ -3689,7 +3693,7 @@ export function useChatMessages(
       if (banner !== null) setMessageError(banner);
       setMessages((prev) =>
         updateMessage(prev, assistantMessageId, (msg) =>
-          failAssistantMessage(msg, { message: 'Failed to process request. Please try again.' }))
+          failAssistantMessage(msg, { message: t('chatView:chat.requestFailedRetry') }))
       );
     } finally {
       requestKeys.settle(requestKey, ended);

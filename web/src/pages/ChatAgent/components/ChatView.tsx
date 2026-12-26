@@ -167,6 +167,7 @@ import { ChatRestoreOffer } from './chatView/ChatRestoreOffer';
 import { useToolCallAnnouncer } from './chatView/useToolCallAnnouncer';
 import { MobileNavDrawer } from './chatView/MobileNavDrawer';
 import { useChatScroll } from './chatView/useChatScroll';
+import { useThreadOpenShown } from './chatView/useThreadOpenShown';
 import { useStreamFollow } from './chatView/transcriptFollow';
 import { OlderHistoryRow } from './chatView/OlderHistoryRow';
 import { isTurnOpen, useTranscriptFollow } from './chatView/useTranscriptFollow';
@@ -584,6 +585,7 @@ function ChatView({ workspaceId, threadId, initialTaskId, onBack, workspaceName:
     threadId,
     stayPut: replyScroll === 'stay',
   });
+  useThreadOpenShown({ threadId, isActive, isLoadingHistory, hasTranscript: messages.length > 0 });
   const {
     scrollAreaRef,
     transcriptFloorRef,
@@ -634,7 +636,7 @@ function ChatView({ workspaceId, threadId, initialTaskId, onBack, workspaceName:
   const loadOlderPage = useCallback(() => {
     void loadOlderHistory(holdPlace);
   }, [loadOlderHistory, holdPlace]);
-  // What a newest page cut short on its bytes is owed, landed the same way.
+  // The rest of the first page's turns, landed the same way.
   useHistoryBackfill({
     snapshot: olderHistory,
     ready: isActive && entryRestored,
@@ -1488,9 +1490,9 @@ function ChatView({ workspaceId, threadId, initialTaskId, onBack, workspaceName:
   const transcriptSource = useMemo(() => ({
     messages, subagentTranscripts, collectWrites, getAgent,
     replaying: isLoadingHistory || isReconnecting,
-    chatActions: { threadId: savedThreadId, navigation: subagentMessageActions, sendInstruction: handleSubagentInstruction },
+    chatActions: { threadId: savedThreadId, navigation: subagentMessageActions, sendInstruction: handleSubagentInstruction, readRuns: hydrateTaskTranscript },
   }), [messages, subagentTranscripts, collectWrites, getAgent, isLoadingHistory, isReconnecting,
-    savedThreadId, subagentMessageActions, handleSubagentInstruction]);
+    savedThreadId, subagentMessageActions, handleSubagentInstruction, hydrateTaskTranscript]);
   const transcript = useTranscriptReader(transcriptSource);
 
   // Add context from FilePanel or message selection to ChatInput
@@ -2111,7 +2113,7 @@ function ChatView({ workspaceId, threadId, initialTaskId, onBack, workspaceName:
               ) : activeAgent ? (
                 <ScrollArea key="subagent" ref={subagentScrollRoot} className={TRANSCRIPT_SCROLL}>
                   <div className={`px-3 pt-3 md:px-6 md:pt-4 ${TRANSCRIPT_BOTTOM_PAD} flex justify-center`}>
-                    <SubagentTranscript agent={activeAgent} threadId={savedThreadId} navigation={subagentMessageActions} live={subagentTurnLive} />
+                    <SubagentTranscript agent={activeAgent} threadId={savedThreadId} navigation={subagentMessageActions} live={subagentTurnLive} readRuns={hydrateTaskTranscript} />
                   </div>
                 </ScrollArea>
               ) : (
