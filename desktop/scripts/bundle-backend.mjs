@@ -130,13 +130,11 @@ export const PG_LIBRARIES = {
       text: { file: 'lz4.txt', url: github('lz4/lz4', 'v1.10.0', 'lib/LICENSE'), sha256: '8b58c446121a109ccf32edc094bba3010a3d85e4ee3702950db55e4d3e87736c' },
     },
     {
-      // Released only as tarballs, from the maintainer's site.
       name: 'libedit', version: '20260512-3.1', libs: ['libedit'], license: 'BSD-3-Clause',
       text: {
         file: 'libedit.txt',
-        url: 'https://thrysoee.dk/editline/libedit-20260512-3.1.tar.gz',
-        sha256: '432d5e7ea8b0116dd39f2eca7bc11d0eed77faa6b77ea526ace89907c23ea4a0',
-        member: 'libedit-20260512-3.1/COPYING',
+        url: 'https://raw.githubusercontent.com/spdx/license-list-data/main/text/BSD-3-Clause.txt',
+        sha256: '5a93d5831e1297ab10fe643e1a631e83be392896da14ee2951285a79012df69d',
       },
     },
     {
