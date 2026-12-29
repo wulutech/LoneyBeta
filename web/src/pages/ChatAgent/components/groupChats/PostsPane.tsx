@@ -12,9 +12,11 @@ import { useLocation } from 'react-router';
 import { useTranslation } from 'react-i18next';
 import { Loader } from '@/components/ui/loader';
 import { toast } from '@/components/ui/use-toast';
+import { callKey } from '@/lib/threadPostCalls';
 import { postsAwaitingBot } from '@/lib/threadPosts';
 import { cn } from '@/lib/utils';
 import type { MentionBot } from '@/components/ui/chat-input.botMentions';
+import type { ThreadPostCall } from '@/types/bots';
 import JumpToLatestPill from '../JumpToLatestPill';
 import { BotTimeDivider } from '../bots/BotTimeDivider';
 import { useArrival } from '../../hooks/useArrival';
@@ -22,6 +24,7 @@ import { readPostFind } from '../../utils/findRoute';
 import { markWords, uncover, useWordMarks } from '../chatView/searchMarks';
 import { ComposerGround } from '../chatView/ComposerGround';
 import { publishComposerHeight } from '../chatView/composerHeight';
+import { DRAW_BUDGET_MS } from '../chatView/useTurnJump';
 import { BotAtWork } from '../threadPosts/BotRow';
 import type { Awaiting } from '../threadPosts/ThreadPostRow';
 import { GroupChatComposer, type GroupChatComposerHandle, type GroupChatSend } from './GroupChatComposer';
@@ -85,9 +88,21 @@ export function PostsPane({
   );
   const unanswered = useMemo(() => postsAwaitingBot(posts), [posts]);
   const { calls } = place;
+  // Each bot a post called stands on its own: one at work is shown as such,
+  // one done without answering is named on the post, and one whose turn was
+  // refused says why under it, to its caller.
   const awaitingOf = (post: ShownPost): Awaiting => {
-    if (post.pending || !unanswered.has(post.post_id) || calls.open?.has(post.post_id)) return null;
-    return calls.open ? 'unanswered' : 'sent';
+    if (post.pending) return null;
+    const bots: string[] = [];
+    const refused: ThreadPostCall[] = [];
+    for (const { bot_id: botId } of post.to_bots) {
+      const key = callKey(post.post_id, botId);
+      const refusal = calls.refused.get(key);
+      if (refusal) refused.push(refusal);
+      else if (unanswered.has(key) && !calls.open?.has(key)) bots.push(botId);
+    }
+    if (!bots.length && !refused.length) return null;
+    return { state: calls.open ? 'unanswered' : 'sent', bots, ...(refused.length ? { refused } : {}) };
   };
   const first = posts[0];
   const last = posts[posts.length - 1];
@@ -144,20 +159,25 @@ export function PostsPane({
    *  focus, unless what was asked for is a comment, which its own pane focuses. */
   const openPost = async (postId: string, { query = '', focus = true } = {}) => {
     const ask = ++askRef.current;
+    const scrolls = scroll.readerScrolls();
     const found = await place.reveal(postId);
-    if (askRef.current !== ask) return;
+    if (askRef.current !== ask || scroll.readerScrolls() !== scrolls) return;
     if (found !== 'shown') {
       toast({ title: t(`chatView:find.${found}`) });
       return;
     }
-    // Drawn on the next frame once an older page joined on.
-    requestAnimationFrame(() => {
+    const deadline = performance.now() + DRAW_BUDGET_MS;
+    const land = () => {
       const pane = scrollRef.current;
-      if (!pane || askRef.current !== ask) return;
+      if (!pane || askRef.current !== ask || scroll.readerScrolls() !== scrolls) return;
       const posts = () => [...pane.querySelectorAll<HTMLElement>(`[data-post-id="${CSS.escape(postId)}"]`)];
       const row = posts()[0]?.closest<HTMLElement>('[data-post-row]');
-      if (!row) return;
-      row.scrollIntoView({ block: 'center', behavior: 'smooth' });
+      if (!row) {
+        // An older page just joined on may be drawn some frames after it is read.
+        if (performance.now() < deadline) requestAnimationFrame(land);
+        else toast({ title: t('chatView:find.failed') });
+        return;
+      }
       row.removeAttribute('data-post-flash');
       void row.offsetWidth;
       row.setAttribute('data-post-flash', '');
@@ -166,14 +186,10 @@ export function PostsPane({
       const marks = query ? markWords(pane, posts, query) : null;
       hold(marks);
       const at = marks?.at();
-      if (!at) return;
-      uncover(at);
-      // A long message has them past what its middle shows.
-      if (row.offsetHeight > pane.clientHeight / 2) {
-        const top = pane.scrollTop + at.getBoundingClientRect().top - pane.getBoundingClientRect().top;
-        pane.scrollTo({ top: top - pane.clientHeight / 3 });
-      }
-    });
+      if (at) uncover(at);
+      scroll.toRow(row, marks?.at);
+    };
+    requestAnimationFrame(land);
   };
 
   // An address naming a message (a search's hit) goes to it. A comment is in
@@ -291,7 +307,11 @@ export function PostsPane({
         visible={scroll.pill.visible}
         hasNew={scroll.pill.newCount > 0}
         newCount={scroll.pill.newCount}
-        onJump={() => scroll.toBottom('smooth')}
+        onJump={() => {
+          // One still on its way to a message is wanted no more.
+          askRef.current++;
+          scroll.toBottom('smooth');
+        }}
       />
       {overlay}
       <div

@@ -8,6 +8,9 @@
 
 import { edgeBlockOf } from '@/api/errors';
 import { finalizeAssistantMessage } from './finalizeMessage';
+import { endOpenCalls } from './openCalls';
+import { fetchRunTimes } from './fetchRunTimes';
+import type { RunAt } from './runTimes';
 import { holdsContent } from './continuedBubbles';
 import type { StreamEventProcessor } from './processStreamEvent';
 import { noteLiveRun } from '../latestRun';
@@ -66,6 +69,9 @@ export interface ReconnectOptions {
   resetCursor?: boolean;
   idleAbortMs?: number;
   snapshotAtMs?: number;
+  /** When the run began on this browser's clock, for an attach that joins it
+   *  part way (the status's `running_ms`). */
+  clockFrom?: number;
   resetSubagentProjection?: boolean;
   /** Set by the disconnect retry loop for its own attempts: a drop of this
    *  stream, or a failure to open it, is handed to it instead of ending the
@@ -167,7 +173,7 @@ export const releaseStreamOwnership = (rt: RecoveryRuntime) => {
 export const reconnectToStream = async (
   rt: RecoveryRuntime,
   deps: RecoveryDeps,
-  { activeTasks = [], runId, resetCursor = false, idleAbortMs, snapshotAtMs, resetSubagentProjection = true, onDrop, owned, unheardEndIsDrop = false }: ReconnectOptions = {},
+  { activeTasks = [], runId, resetCursor = false, idleAbortMs, snapshotAtMs, clockFrom, resetSubagentProjection = true, onDrop, owned, unheardEndIsDrop = false }: ReconnectOptions = {},
 ) => {
   if (runId) rt.pause.attach(runId);
   // Reconnect targets the LATCHED thread, not the threadId prop: a brand-new
@@ -271,6 +277,7 @@ export const reconnectToStream = async (
     ...createAssistantMessage(assistantMessageId, turnIndex),
     ...(attachedRunId && { replayRunId: attachedRunId }),
     ...(continuedId ? { continues: continuedId } : {}),
+    ...(clockFrom !== undefined && { clockFrom }),
   });
   {
     // Replace trailing empty history assistant message (created by history replay for the
@@ -320,6 +327,18 @@ export const reconnectToStream = async (
   // Prepare refs for event handlers — use persistent subagent state
   const refs = deps.buildStreamRefs({ isReconnect: true, withUnresolvedInterrupt: true });
 
+  // Register the reconnect reader on mainStreamAbortRef so a user stop aborts
+  // it. Without this, stopWorkflow's abort is a no-op during a reconnect: the
+  // reader keeps consuming SSE + mutating messages and the finally below
+  // re-runs cleanup (re-toggling isLoading / re-opening report-back) after the
+  // stop already tore everything down. Ahead of the processor, which takes the
+  // registered reader for its own: a run attached as the one before it ends
+  // still finds that one's here.
+  const abortController = new AbortController();
+  rt.mainStreamAbortRef.current = abortController;
+  // This reconnect now owns the spinner set above (setIsReconnecting(true)).
+  rt.isReconnectingOwnerRef.current = abortController;
+
   const wasInterruptedRef = { current: false };
   const baseProcessEvent = deps.createProcessor(assistantMessageId, refs, wasInterruptedRef);
   // The bubbles this reader wrote to, read when it ends: its own, the one it
@@ -331,16 +350,6 @@ export const reconnectToStream = async (
     if (continuedId !== null) ids.add(continuedId);
     return ids;
   };
-
-  // Register the reconnect reader on mainStreamAbortRef so a user stop aborts
-  // it. Without this, stopWorkflow's abort is a no-op during a reconnect: the
-  // reader keeps consuming SSE + mutating messages and the finally below
-  // re-runs cleanup (re-toggling isLoading / re-opening report-back) after the
-  // stop already tore everything down.
-  const abortController = new AbortController();
-  rt.mainStreamAbortRef.current = abortController;
-  // This reconnect now owns the spinner set above (setIsReconnecting(true)).
-  rt.isReconnectingOwnerRef.current = abortController;
 
   // Idle watchdog (report-back catch-up only — gated on idleAbortMs). The
   // per-run stream has no terminal sentinel (~8s handshake after the summary,
@@ -715,7 +724,7 @@ export const reconnectToStream = async (
       !rt.wasStoppedRef.current &&
       (!abortController.signal.aborted || idleClosed)
     ) {
-      cleanupAfterStreamEnd(rt, deps);
+      cleanupAfterStreamEnd(rt, deps, { runId: attachedRunId });
     } else if (stillActive && !dropped && wasInterruptedRef.current) {
       // A stream that ends on a question or an approval card skips the
       // cleanup, and the server sends no wake for an interrupted summary. The
@@ -1013,8 +1022,8 @@ export const attemptReconnectAfterDisconnect = async (
 
   // Settle the bubble we gave up on, and the ones the reconnects that dropped
   // too were writing. Nothing else does: cleanupAfterStreamEnd resets the
-  // *session* (isLoading, subagents) but never touches the
-  // message, and the other stream-end paths each clear isStreaming themselves
+  // *session* (isLoading, subagents) but settles no
+  // bubble, and the other stream-end paths each clear isStreaming themselves
   // on their way out. Left set, the bubble keeps its loading animation forever
   // while the composer has already flipped back to send — visibly alive, inert,
   // and with its hover actions suppressed so it cannot even be retried.
@@ -1028,7 +1037,8 @@ export const attemptReconnectAfterDisconnect = async (
   // showed, so a later wake for it can still attach.
   if (!rendered && rt.currentRunIdRef.current === latchedRunId) rt.currentRunIdRef.current = null;
 
-  cleanupAfterStreamEnd(rt, deps);
+  // The reload below times the turn.
+  cleanupAfterStreamEnd(rt, deps, { runId: null });
   if (unheard === 'failed') return;
   // The reload rebuilds the turn from the server, from its checkpoint once the
   // run is over and from the run's stream while it is not, so the bubbles on
@@ -1043,10 +1053,17 @@ export const attemptReconnectAfterDisconnect = async (
 
 /**
  * Shared cleanup logic for all stream-end paths (send, reconnect, HITL resume).
- * Resets the session's loading and streaming state and finalizes subagents;
- * it never touches the messages.
+ * Resets the session's loading and streaming state and finalizes subagents.
+ * Of the messages it touches only the calls still out, which nothing will
+ * answer now; each path settles its own bubbles, ahead of this. `ended` is the
+ * run the stream was of, whose times are read if its closing frame never told
+ * them.
  */
-export const cleanupAfterStreamEnd = (rt: RecoveryRuntime, deps: RecoveryDeps) => {
+export const cleanupAfterStreamEnd = (
+  rt: RecoveryRuntime, deps: RecoveryDeps, ended: RunAt = { runId: rt.currentRunIdRef.current, bubbleId: rt.currentMessageRef.current },
+) => {
+  void fetchRunTimes(rt, rt.threadIdRef.current, ended);
+  rt.setMessages(endOpenCalls);
   rt.setIsLoading(false);
   rt.clearTurnStatus();
   rt.setIsCompacting(false);

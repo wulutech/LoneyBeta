@@ -60,9 +60,21 @@ class HandedOff(NamedTuple):
 
 
 class BotConversation(NamedTuple):
-    """The thread is ``bot_id``'s own conversation."""
+    """The thread is ``bot_id``'s own conversation: a person's bot's one
+    with neither of the rest, a workspace bot's (migration 190) with one.
+
+    ``member_id`` is a private chat with that person, who alone reads it:
+    the caller passes them as ``created_by`` too, so the thread reads as
+    theirs and kept private (``thread_reach``). ``chat_id`` is the group chat
+    whose calls run in it. ``shared`` opens that one to the bot's whole
+    workspace from the start, by no one person, as a group chat of that
+    workspace is; without it, another workspace's chat, it is nobody's by
+    the ordinary rule (``access.thread_access``)."""
 
     bot_id: str
+    member_id: Optional[str] = None
+    chat_id: Optional[str] = None
+    shared: bool = False
 
 
 # The bot of the thread that handed a new thread its first message, while
@@ -192,6 +204,15 @@ async def create_thread(
     if isinstance(bot, BotConversation):
         columns.extend(("bot_id", "bot_role"))
         params.extend((bot.bot_id, _sql.BOT_CONVERSATION))
+        if bot.member_id is not None:
+            columns.append("bot_member_id")
+            params.append(bot.member_id)
+        if bot.chat_id is not None:
+            columns.append("bot_chat_id")
+            params.append(bot.chat_id)
+        if bot.shared and "workspace_shared_at" not in columns:
+            columns.append("workspace_shared_at")
+            params.append(datetime.now(timezone.utc))
     elif isinstance(bot, HandedOff) and normalize_uuid(bot.thread_id):
         columns.extend(("bot_id", "bot_role"))
         expressions["bot_id"] = _HANDED_OFF_BOT
@@ -462,7 +483,8 @@ async def truncate_thread_from_turn(
 
 async def delete_thread(conversation_thread_id: str, conn=None) -> bool:
     """Delete thread (CASCADE to queries, responses), and unpin every
-    automation from it in the same statement.
+    automation from it in the same statement. One of a person's bot's threads
+    leaves its link to the bot, whose usage still counts what it cost.
 
     The thread's checkpoints stay, so an automation still pinned to its id
     would make the row again and run on the deleted conversation; a pin with
@@ -479,9 +501,29 @@ async def delete_thread(conversation_thread_id: str, conn=None) -> bool:
                     UPDATE automations
                        SET conversation_thread_id = NULL, updated_at = NOW()
                      WHERE conversation_thread_id = %(id)s
+                ),
+                deleted AS (
+                    DELETE FROM conversation_threads
+                     WHERE conversation_thread_id = %(id)s
+                    RETURNING conversation_thread_id, bot_id, workspace_id
+                ),
+                bots_own AS (
+                    SELECT d.conversation_thread_id, d.bot_id
+                      FROM deleted d
+                      JOIN bots b ON b.bot_id = d.bot_id
+                      JOIN workspaces w ON w.workspace_id = d.workspace_id
+                     WHERE w.user_id = b.user_id
+                ),
+                -- Left by a bot's thread that had the id before this one.
+                unlinked AS (
+                    DELETE FROM bot_deleted_threads l
+                     USING deleted d
+                     WHERE l.thread_id = d.conversation_thread_id
+                       AND NOT EXISTS (SELECT 1 FROM bots_own)
                 )
-                DELETE FROM conversation_threads
-                WHERE conversation_thread_id = %(id)s
+                INSERT INTO bot_deleted_threads (thread_id, bot_id)
+                SELECT conversation_thread_id, bot_id FROM bots_own
+                ON CONFLICT (thread_id) DO UPDATE SET bot_id = EXCLUDED.bot_id, deleted_at = NOW()
             """,
                 {"id": conversation_thread_id},
             )

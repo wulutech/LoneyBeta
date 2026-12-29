@@ -24,7 +24,7 @@ import { DesktopDownloadLink } from '@/pages/Plugins/components/DesktopDownloadL
 import type { ComputerCreate, ComputerProviderOption, ResourceTier, WorkspaceQuota } from '@/types/api';
 
 import { useComputerProviders, useComputers } from '../hooks/useComputers';
-import { serverTakesRemoteControl, useThisMacAvailability } from '../hooks/useRemoteControl';
+import { serverTakesRemoteControl, serverTakesWindows, useThisMacAvailability } from '../hooks/useRemoteControl';
 import { useTierQuota } from '../hooks/useTierQuota';
 import { COMPUTER_NAME_MAX, nextComputerName } from '../utils/computerName';
 import { NameRefusal } from './computerParts';
@@ -44,6 +44,8 @@ import {
   providerOptions,
   THIS_MAC_OPTION,
   thisMacOption,
+  THIS_PC_OPTION,
+  thisPcOption,
   type ProviderGate,
   type ThisMacCard,
 } from './providerUi';
@@ -62,10 +64,11 @@ import {
 } from './tierUi';
 
 /**
- * Where the new computer comes from: this Mac, the user's own machine over
- * SSH, or a provider that runs it, null while every one on offer is locked.
+ * Where the new computer comes from: this Mac, this Windows PC, another
+ * machine of the user's over SSH, or a provider that runs it, null while every
+ * one on offer is locked.
  */
-type Source = 'thisMac' | 'ssh' | { hosted: string | null };
+type Source = 'thisMac' | 'thisPc' | 'ssh' | { hosted: string | null };
 
 /**
  * The source from the user's pick. Derived rather than seeded: the lists and
@@ -77,9 +80,11 @@ function sourceOf(
   picked: string | null,
   providers: readonly ComputerProviderOption[],
   thisMac: ThisMacCard | null,
+  thisPc: boolean,
   gate: ProviderGate,
 ): Source {
   if (picked === THIS_MAC_OPTION && thisMac === 'offered' && gate.ownMachinesRule === null) return 'thisMac';
+  if (picked === THIS_PC_OPTION && thisPc && gate.ownMachinesRule === null) return 'thisPc';
   const option = providers.find((p) => p.kind === picked);
   const kind = option && !isProviderLocked(option, gate) ? option.kind : defaultProviderKind(providers, gate);
   return kind === 'ssh' ? 'ssh' : { hosted: kind };
@@ -159,8 +164,7 @@ function CreateComputerDialog({
   // Once a computer is this Mac the card says so instead of pairing it again,
   // so the card waits for the list to answer that. Where this server could
   // take it but this app cannot pair it, the card still shows, held, saying
-  // what it would take: the desktop app, on a Mac in a browser; on Windows,
-  // support that is still to come. The panel opens this form once it has read
+  // that it takes the desktop app. The panel opens this form once it has read
   // whether this Mac is one, so the form lays out on that read, not a new one
   // that could land mid-entrance.
   const thisMac = useThisMacAvailability({ enabled: true, reread: false });
@@ -168,12 +172,11 @@ function CreateComputerDialog({
   if (thisMac.offered) {
     if (thisMac.added !== undefined) thisMacCard = thisMac.added ? 'added' : 'offered';
   } else if (serverTakesRemoteControl(providerData)) {
-    const os = clientOs();
-    if (os === 'windows') thisMacCard = 'windows';
-    else if (os === 'mac' && !isDesktopShell()) thisMacCard = 'needsApp';
+    if (clientOs() === 'mac' && !isDesktopShell()) thisMacCard = 'needsApp';
   }
+  const thisPcCard = clientOs() === 'windows' && serverTakesWindows(providerData);
 
-  const source = sourceOf(picked, providers, thisMacCard, gate);
+  const source = sourceOf(picked, providers, thisMacCard, thisPcCard, gate);
   const hosted = typeof source === 'object' ? source.hosted : null;
   // A provider whose computer is a whole machine (the server's own), sized by
   // itself: no tiers to offer, and drawn as that machine.
@@ -182,12 +185,20 @@ function CreateComputerDialog({
   const offer = offeredTiers(providers.find((p) => p.kind === hosted));
   const tier: ResourceTier =
     offer.tiers.includes(pickedTier) && !isTierBlocked(tierCapacity(quota, pickedTier)) ? pickedTier : 'standard';
-  const ssh = useSshSetup(source === 'ssh');
+  // This PC is paired as any machine over SSH is, by a command of its own.
+  const pairs = source === 'ssh' || source === 'thisPc';
+  // Each has a pairing and a way in of its own, so nothing of one shows for the other.
+  const overSsh = useSshSetup(source === 'ssh');
+  const pc = useSshSetup(source === 'thisPc', { thisPc: true });
+  const ssh = source === 'thisPc' ? pc : overSsh;
+  // Not connected yet: its picture and name wait for the machine, and the
+  // steps to reach it are all there is to do.
+  const reaching = pairs && !ssh.ready;
   const addThisMac = useAddThisMac(source === 'thisMac');
   const mac = addThisMac.setup;
   // A machine the user brings is sized by them, so its tier is never a pick,
   // and left unnamed it goes by its hostname once it has answered.
-  const own = source === 'thisMac' ? mac : source === 'ssh' ? ssh : null;
+  const own = source === 'thisMac' ? mac : pairs ? ssh : null;
   // The name a computer left unnamed gets: the source's default, numbered past
   // the user's names as the server numbers it. The field holds it until the
   // user types, and follows the source until then.
@@ -235,7 +246,7 @@ function CreateComputerDialog({
   const trimmedName = (typed ?? '').trim();
   const fields: ComputerCreate | null = source === 'thisMac'
     ? addThisMac.body({ name: trimmedName })
-    : source === 'ssh'
+    : pairs
       ? ssh.create && ownMachineCreate(ssh.create, { name: trimmedName })
       : {
         ...(trimmedName ? { name: trimmedName } : {}),
@@ -279,11 +290,16 @@ function CreateComputerDialog({
   // then SSH, both in preview.
   const providerCards = providerOptions(t, providers, gate).map((o) =>
     // Beside the title, where a lock note would sit; a lock note wins.
-    o.value === 'ssh' && !o.note ? { ...o, note: t('computer.ssh.previewLabel', 'Preview') } : o,
+    o.value === 'ssh' && !o.note ? {
+      ...o,
+      ...(serverTakesWindows(providerData) ? { description: t('computers:computer.ssh.anyMachine') } : {}),
+      note: t('computer.ssh.previewLabel', 'Preview'),
+    } : o,
   );
   const options: RadioCardOption<string>[] = [
     ...providerCards.filter((o) => providerManagesSpec(o.value)),
     ...(thisMacCard ? [thisMacOption(t, thisMacCard, gate)] : []),
+    ...(thisPcCard ? [thisPcOption(t, gate)] : []),
     ...providerCards.filter((o) => !providerManagesSpec(o.value)),
   ];
 
@@ -291,7 +307,7 @@ function CreateComputerDialog({
     <ModalShell
       labelId={titleId}
       title={t('computer.newComputer', 'New computer')}
-      subtitle={t(
+      subtitle={own ? undefined : t(
         'computer.createDesc',
         'A separate machine with its own files. Workspaces you put on it start and stop with it.',
       )}
@@ -303,67 +319,73 @@ function CreateComputerDialog({
       // Every provider shows the same name field and cards over a body of its
       // own, so a pick changes only that body: the panel holds its size and a
       // longer body (this Mac's disclosure) scrolls. Sized for the spec list.
-      fixedHeight={options.length > 1 ? FORM_HEIGHT : undefined}
+      // A machine reached by a command has neither field nor picture yet, and
+      // would leave that size half empty, so it takes its own.
+      fixedHeight={options.length > 1 && !pairs ? FORM_HEIGHT : undefined}
       stacked
       footer={footer}
     >
       <form id={formId} onSubmit={submit} className="flex flex-col gap-4">
-        <MachinePreview
-          machine={
-            own
-              ? ownPreview(t, own.ready, source === 'thisMac')
-              : hostedMachine
-                ? localPreview(t, hosted, clientOs() === 'mac')
-                : hostedPreview(t, hosted ?? providers[0]?.kind ?? null, offer, tier)
-          }
-        />
-        <div className="flex flex-col gap-1.5">
-          <label htmlFor={nameId} className="text-xs font-medium" style={{ color: 'var(--color-text-secondary)' }}>
-            {t('computer.nameLabel', 'Name')}
-            {/* A field holding a name is not one to leave blank. */}
-            {suggested === null && (
-              <>
-                {' '}
-                <span className="font-normal" style={{ color: 'var(--color-text-tertiary)' }}>{t('common.optional')}</span>
-              </>
-            )}
-          </label>
-          <NameRefusal refusal={nameError} edge="var(--color-shell-edge, var(--color-border-muted))">
-            {(field, borderColor) => (
-              <Input
-                ref={nameRef}
-                id={nameId}
-                value={name}
-                maxLength={COMPUTER_NAME_MAX}
-                onChange={(e) => {
-                  setTyped(e.target.value);
-                  onNameEdit?.();
-                }}
-                // The suggested name is replaced by typing, as a rename field's is;
-                // the click that focused it would otherwise drop a caret into it.
-                onFocus={(e) => {
-                  if (typed === null) e.currentTarget.select();
-                }}
-                onMouseUp={(e) => {
-                  if (typed === null) e.preventDefault();
-                }}
-                disabled={busy}
-                autoComplete="off"
-                spellCheck={false}
-                {...field}
-                // Cleared, it still says what the computer will be called; a machine
-                // the user brings says so before it has answered with its name.
-                placeholder={suggested ?? (own ? t('computers:computer.nameFromMachine', "Defaults to the machine's name") : undefined)}
-                style={{ backgroundColor: 'var(--color-shell-fill, var(--color-bg-input))', borderColor, color: 'var(--color-text-primary)' }}
-              />
-            )}
-          </NameRefusal>
-        </div>
+        {!reaching && (
+          <MachinePreview
+            machine={
+              own
+                ? ownPreview(t, own.ready, source === 'thisMac')
+                : hostedMachine
+                  ? localPreview(t, hosted, clientOs() === 'mac')
+                  : hostedPreview(t, hosted ?? providers[0]?.kind ?? null, offer, tier)
+            }
+          />
+        )}
+        {!reaching && (
+          <div className="flex flex-col gap-1.5">
+            <label htmlFor={nameId} className="text-xs font-medium" style={{ color: 'var(--color-text-secondary)' }}>
+              {t('computer.nameLabel', 'Name')}
+              {/* A field holding a name is not one to leave blank. */}
+              {suggested === null && (
+                <>
+                  {' '}
+                  <span className="font-normal" style={{ color: 'var(--color-text-tertiary)' }}>{t('common.optional')}</span>
+                </>
+              )}
+            </label>
+            <NameRefusal refusal={nameError} edge="var(--color-shell-edge, var(--color-border-muted))">
+              {(field, borderColor) => (
+                <Input
+                  ref={nameRef}
+                  id={nameId}
+                  value={name}
+                  maxLength={COMPUTER_NAME_MAX}
+                  onChange={(e) => {
+                    setTyped(e.target.value);
+                    onNameEdit?.();
+                  }}
+                  // The suggested name is replaced by typing, as a rename field's is;
+                  // the click that focused it would otherwise drop a caret into it.
+                  onFocus={(e) => {
+                    if (typed === null) e.currentTarget.select();
+                  }}
+                  onMouseUp={(e) => {
+                    if (typed === null) e.preventDefault();
+                  }}
+                  disabled={busy}
+                  autoComplete="off"
+                  spellCheck={false}
+                  {...field}
+                  // Cleared, it still says what the computer will be called; a machine
+                  // the user brings says so before it has answered with its name.
+                  placeholder={suggested ?? (own ? t('computers:computer.nameFromMachine', "Defaults to the machine's name") : undefined)}
+                  style={{ backgroundColor: 'var(--color-shell-fill, var(--color-bg-input))', borderColor, color: 'var(--color-text-primary)' }}
+                />
+              )}
+            </NameRefusal>
+          </div>
+        )}
 
-        {options.length > 1 && (
+        {options.length > 1 && !(pairs && ssh.ready) && (
           <RadioCardGroup
             options={options}
-            value={source === 'thisMac' ? THIS_MAC_OPTION : source === 'ssh' ? 'ssh' : hosted}
+            value={source === 'thisMac' ? THIS_MAC_OPTION : source === 'thisPc' ? THIS_PC_OPTION : source === 'ssh' ? 'ssh' : hosted}
             onChange={setPicked}
             label={t('computer.provider.label', 'Provider')}
             // Side by side keeps the form short; a third option joins the row,
@@ -373,7 +395,7 @@ function CreateComputerDialog({
           />
         )}
 
-        {thisMacCard === 'needsApp' && (
+        {thisMacCard === 'needsApp' && source !== 'ssh' && (
           <p className="-mt-2 text-xs" style={{ color: 'var(--color-text-tertiary)' }} data-testid="this-mac-needs-app">
             <Trans
               i18nKey="computer.remoteControl.needsAppHint"
@@ -384,7 +406,7 @@ function CreateComputerDialog({
         )}
 
         {/* Each Mac pairs itself, from the app running on it. */}
-        {thisMacCard === 'added' && (
+        {thisMacCard === 'added' && source !== 'ssh' && (
           <p className="-mt-2 text-xs" style={{ color: 'var(--color-text-tertiary)' }} data-testid="this-mac-another">
             <Trans
               i18nKey="computers:computer.remoteControl.anotherMacHint"
@@ -396,8 +418,8 @@ function CreateComputerDialog({
 
         {source === 'thisMac' ? (
           <RemoteControlSetup state={mac} account={thisMac.status?.account ?? ''} busy={busy} />
-        ) : source === 'ssh' ? (
-          <SshSetup state={ssh} busy={busy} />
+        ) : pairs ? (
+          <SshSetup key={source} state={ssh} busy={busy} only={source === 'thisPc' ? 'windows' : undefined} />
         ) : hostedMachine ? null : (
           // Before the list answers whether the size may be left to the plan,
           // a click on the size shown is a pick too, though the radio already

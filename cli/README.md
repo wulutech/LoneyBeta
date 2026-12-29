@@ -56,7 +56,7 @@ requires `--server` so the computer cannot choose where to send your token.
 A different distribution refuses the job.
 The server also sets `LANGALPHA_PRODUCT_NAME`, the name help and messages call
 the product by; it changes nothing else.
-Run `login` and `logout` outside jobs to manage personal sign-ins.
+Run `login`, `logout` and `connect` outside jobs.
 Upgrade every CLI on the job's PATH. Older releases ignore the job marker
 and can still use personal sign-ins.
 
@@ -74,6 +74,27 @@ when the server names an issuer, whose metadata must name that issuer too,
 asking it for the API scopes the server lists where it reads them from the
 token, and otherwise reads a personal access token (`la_pat_...`) from stdin;
 `--with-token` forces the latter, for CI.
+
+## Adding the computer you are on
+
+On Linux or WSL,
+`LANGALPHA_CODE=<code> npx langalpha@latest connect --server <url>` connects
+the computer it runs on, with nothing installed first but Node.js. Copy the
+whole command from the app (**New computer → Your machine (SSH)**), which makes
+the code for your account. It works for 15 minutes, and anyone who has it until
+then could connect a computer of theirs, so keep it to yourself. It is a
+variable because other logins on the computer can read a command's arguments.
+
+The command asks before letting the agent in, then runs the server's own helper
+installer, the script the app shows for a machine without Node.js
+([Linux and WSL helper](https://github.com/ginlix-ai/LangAlpha/blob/main/helper/linux.md)).
+The computer then shows in the app, where you add it. No sign-in is used or
+saved here. If the helper already has a connection, it asks before replacing
+it, and stops under `--yes`. A command from **Reconnect** asks only where the
+connection is another of your computers' or another account's. Run the same
+command again if it was interrupted or failed.
+
+`@latest` is there because npx otherwise runs an older copy already installed.
 
 ## Choosing the server
 
@@ -126,6 +147,7 @@ refused. The docs cover [computers](https://docs.langalpha.ai/cli/computers/), [
 langalpha login [--with-token] [--no-browser]
 langalpha logout
 langalpha whoami
+LANGALPHA_CODE=<code> langalpha connect [-y]
 langalpha computers list
 langalpha computers add [--name N] [--kind K] [--tier T] [--ssh USER@HOST[:PORT]] [--root DIR] [--host-key-fingerprint FP] [-y]
 langalpha computers start <id>
@@ -195,6 +217,7 @@ langalpha vault import <file> [--only A,B] [--skip A,B] [--reason R] [--remove]
 langalpha vault delete <name>
 langalpha groups list
 langalpha groups read [chat] [--from WHO] [--grep TEXT] [-C N] [--since WHEN] [--until WHEN] [--after N] [--before N] [--around N] [--files] [--limit N]
+langalpha groups members <chat>
 langalpha groups get <message> [--to DIR]
 langalpha message targets
 langalpha message agents [--workspace WS] [--limit N] [--offset N]
@@ -221,7 +244,9 @@ secrets in the app.
 
 `groups` reads the group chats the bot running it was called in, so it works only from a
 bot's conversation; anyone else gets a 403. The server words every result and refusal, and
-message numbers are taken as `41` or `#41`. `groups get` saves a message's files under the
+message numbers are taken as `41` or `#41`. `groups members` prints who is in one chat: the
+people who can open it, marked manager, your user or has posted, and the bots there with where
+each was added. `groups get` saves a message's files under the
 current folder, at the same path for the same file each time, or in `--to DIR` under their
 own names, and prints where each one is. A file already there at the same size is kept, and
 a path that would leave the folder is refused; after a failure the others are still tried,

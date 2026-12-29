@@ -31,6 +31,9 @@ import { useStableHandler } from '@/hooks/useStableHandler';
 import { useEditDraft, useEditDraftStore } from '../../hooks/utils/editDrafts';
 import { isSteeringUserMessage, sendNowTarget } from './messagePredicates';
 import { UserBubble } from './UserBubble';
+import { OwnBotChip } from '../bots/OwnBot';
+import { DraftTokenContext, type DraftTokenRenderer } from '../markdown/draftTokenContext';
+import { useLinkActions } from '../../contexts/LinkActionsContext';
 import { SendNowAction } from './SendNowAction';
 import { cn } from '@/lib/utils';
 import { HomeTurnBadge } from './HomeTurnBadge';
@@ -61,6 +64,9 @@ import { EMPTY_OBJ } from './types';
 import { CapturedImagesContext } from '../../contexts/CapturedImagesContext';
 import type { ContentSegmentRecord, FeedbackResult, FoldState, MessageRecord, ToolCallProcessRecord } from './types';
 import type { HtmlWidgetData } from '../../hooks/utils/types';
+
+/** A bot of the reader's in a message they sent. */
+const ownBotToken: DraftTokenRenderer = (token) => (token.startsWith('@') ? <OwnBotChip token={token} /> : null);
 
 // --- MessageBubble ---
 
@@ -187,6 +193,8 @@ export const MessageBubble = memo(function MessageBubble({ message, contentProje
   // Another member's message in a shared workspace's thread, drawn at the
   // start under their name, as a group chat draws everyone but the reader.
   const theirs = isUser && !!shared.sender && !shared.sender.mine;
+  // A share's reader has none of the sharer's bots.
+  const { threads: linksThreads } = useLinkActions();
   // Only the reader's own words keep the end; the agent's and another
   // member's keep the start.
   const atEnd = isUser && !theirs;
@@ -321,8 +329,10 @@ export const MessageBubble = memo(function MessageBubble({ message, contentProje
   // answer however often it is sent, so it has none.
   const canRetry = ownActions && isAssistant && hasError && !unloaded && !!onRetry && isLatestReply && !failure?.ruleStop && shared.canRewrite;
   const planStop = !!failure && !!planStopOf(failure);
-  // What a plan's stop offers, on its card: retry now, or on a model picked first.
-  const planActions = canRetry && planStop && onRetry
+  // What a card offers itself, beside the footer's Retry: a plan's stop,
+  // retry now or on a model picked first; a computer that did not answer,
+  // retry once it is back.
+  const cardActions = canRetry && (planStop || failure?.kind === 'computer_unreachable') && onRetry
     ? { retry: onRetry, otherModel: onRetryOnPickedModel }
     : undefined;
   // The footer buttons this bubble draws. The row shows, takes the focus and
@@ -614,7 +624,9 @@ export const MessageBubble = memo(function MessageBubble({ message, contentProje
         before any of them draws too, or the turn's first call would show
         nothing until it landed; a widget being written draws as a block. */}
     {isUser && typeof message.content === 'string' ? (
-      <SentMessageBody content={message.content} isStreaming={message.isStreaming as boolean} onOpenFile={onOpenFile} />
+      <DraftTokenContext value={theirs || !linksThreads ? null : ownBotToken}>
+        <SentMessageBody content={message.content} isStreaming={message.isStreaming as boolean} onOpenFile={onOpenFile} />
+      </DraftTokenContext>
     ) : ((message.contentSegments as ContentSegmentRecord[] | undefined)?.length ?? 0) > 0 || projection.preparingToolCall !== null
       || projection.blocks.length > 0 ? (
       <CitationMetadataProvider toolCallProcesses={(message.toolCallProcesses as Record<string, Record<string, unknown>>) || EMPTY_OBJ}>
@@ -672,7 +684,7 @@ export const MessageBubble = memo(function MessageBubble({ message, contentProje
           its reply. A turn that produced nothing has the card for its reply. */}
       {failure && (!bot || failureKeepsCard(failure) || !!botTurn?.workOpen) && (
         <div className={hasBody ? 'mt-3' : undefined}>
-          <TurnErrorCard err={failure} planActions={planActions} />
+          <TurnErrorCard err={failure} actions={cardActions} />
           {reportThreadId && isReportable(failure) && (
             <div className="mt-1.5 flex">
               <ReportFailure error={failure} threadId={reportThreadId} unloaded={unloaded} />

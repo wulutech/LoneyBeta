@@ -17,6 +17,7 @@ from typing import Any
 from fastapi import HTTPException
 
 from harness.agent import parts
+from harness.agent.bot_memory import BotMemory
 from harness.agent.parts import AgentPart
 from harness.agent.subagents.ceiling import ToolCeiling
 from harness.agent.middleware import compaction as between_turns
@@ -79,9 +80,13 @@ class ThreadAgent:
     #: The tool ceiling its turns run under, bound beside the parts so a
     #: call's pin reads the configuration the turn's does.
     ceiling: ToolCeiling | None = None
+    #: Its bot's own memory (``AgentInputs.scope``), bound for the same reason.
+    bot_memory: BotMemory | None = None
 
     def _scope(self) -> AbstractContextManager[None]:
-        return parts.scope(self.parts_scope, ceiling=self.ceiling)
+        return parts.scope(
+            self.parts_scope, ceiling=self.ceiling, bot_memory=self.bot_memory
+        )
 
     async def ask(self, ask, values: dict | None = None):
         """``ask`` answered by the agent's own model chain
@@ -256,13 +261,14 @@ async def _thread_agent(
         raise HTTPException(
             status_code=500, detail="Agent configuration not initialized"
         )
-    from src.server.models.bot import conversation_bot_id
     from src.server.database.conversation.threads_read import get_thread_metadata
     from src.server.services.forks.model import ForkLineage
     from src.server.services.agent_profiles import TurnBot
     from src.server.services.thread_agent import AgentInputs
 
-    identity = await TurnIdentity.of(user_id, route.owner_id if route else user_id)
+    identity = await TurnIdentity.of(
+        user_id, route.owner_id if route else user_id, thread_id=thread_id
+    )
     inputs = await AgentInputs.read(
         session,
         identity=identity,
@@ -272,7 +278,7 @@ async def _thread_agent(
         user_profile=await identity.profile(),
         acting_for=workspace_id,
         fork=ForkLineage.of(await get_thread_metadata(thread_id)),
-        bot=await TurnBot.read(conversation_bot_id(thread_info), user_id=identity.owner),
+        bot=await TurnBot.of_thread(thread_info, user_id=identity.owner),
     )
     # A summary written here points at the transcript where the turns' agent finds it.
     backend = layout and SandboxBackend(
@@ -280,6 +286,7 @@ async def _thread_agent(
         layout.workspace,
         history=inputs.thread_history,
         transcript_origin=inputs.transcript_origin,
+        saves_nothing=inputs.scope.saves_nothing,
     )
     graph = await build_agent_graph_with_session(
         session=session,
@@ -322,6 +329,7 @@ async def _thread_agent(
         project=inputs.project,
         parts_scope=inputs.parts_scope,
         ceiling=inputs.scope.ceiling,
+        bot_memory=inputs.scope.bot_memory,
         claude_code=isinstance(getattr(effective_config, "llm_client", None), ClaudeCodeTarget),
         recorded_as=identity.recorded_as,
         shared=identity.shared,
@@ -518,7 +526,7 @@ async def _resolver(
         user_id,
         thread_id,
         route,
-        identity=identity or await TurnIdentity.of(user_id, route.owner_id),
+        identity=identity or await TurnIdentity.of(user_id, route.owner_id, thread_id=thread_id),
         thread=meta,
         is_byok=(await own_access(user_id, sign_ins=False)).api_keys,
         enabled_subagents=((latest or {}).get("metadata") or {}).get("subagents_enabled"),
@@ -535,7 +543,7 @@ async def _summarize(agent: ThreadAgent, config):
     logger.info(f"[compact] thread {agent.thread_id}: the agent compacts nothing")
     scratchpad = (
         ThreadScratchpad.resolve(config, agent.backend.workspace_dir, agent.thread_id)
-        if agent.backend is not None and config is not None
+        if agent.backend is not None and config is not None and not agent.backend.saves_nothing
         else None
     )
     return await compact_messages(

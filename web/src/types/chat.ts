@@ -100,6 +100,9 @@ export interface ModelFallbackNotice {
   paidBy?: string;
   /** The provider `to`'s call went through, which names a sign-in's plan. */
   provider?: string;
+  /** The same model at another speed, not a switch: `standard` where its fast
+   *  speed had no room for the call. */
+  speed?: 'standard';
 }
 
 /** A thread moved onto a model that keeps a session of its own (Claude
@@ -241,6 +244,8 @@ export interface ToolCallProcess {
   toolCall: ToolCallData | null;
   toolCallResult: ToolCallResultData | null;
   isInProgress: boolean;
+  /** Still out, but its turn stopped for the user's answer. */
+  isPaused?: boolean;
   isComplete: boolean;
   isFailed?: boolean;
   order: number;
@@ -654,6 +659,8 @@ export type MessageProvenance =
       senderName: string | null; text: string | null;
       /** The post's files; absent or empty for none. */
       files?: ThreadPostFile[];
+      /** Who called the bot, when not its owner; absent for the owner's own call. */
+      caller?: { userId: string; name: string | null } | null;
     }
   /** An automation saved from this thread that the server switched off. */
   | { kind: 'automation_stopped'; automationId: string; name: string };
@@ -768,6 +775,9 @@ export type UserMessage = {
    *  of it: the bubble opens no turn of the server's, and an edit of it goes
    *  out as a send. */
   unadmitted?: boolean;
+  /** The reason a person gave for rejecting a paused call, which replay draws
+   *  as a message: its turn carries on the one before it. */
+  resumesPause?: true;
   /** Sent from this view, as against drawn from history, a replay or a
    *  reconnect: only such a bubble arrives with an entrance (isFreshSend). */
   sentHere?: true;
@@ -850,10 +860,19 @@ export type AssistantMessage = {
   postedNothing?: boolean;
   /** The run's resolved model, independent of later composer changes. */
   turnModel?: TurnModel;
-  /** Server settlement instant supplied by historical replay. */
+  /** When the server saved the run as settled: from replay, the run's
+   *  `run_end`, or a read of its times (`session/stream/runTimes.ts`). */
   completedAt?: number;
+  /** When the server says that run began, with `completedAt`: later than the
+   *  message it answers for a reply regenerated or retried. Absent from an
+   *  older server's replay. */
+  startedAt?: number;
+  /** When the run began on this browser's clock, where the message it answers
+   *  does not say: what a running turn counts from, and what a locally observed
+   *  end is measured against. */
+  clockFrom?: number;
   /** Local observation of completion, stop, or failure. Not set on transport
-   * loss or a paused turn; replay's completedAt takes precedence. */
+   * loss or a paused turn; the server's completedAt takes precedence. */
   completionObservedAt?: number;
 };
 

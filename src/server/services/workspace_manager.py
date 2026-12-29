@@ -33,6 +33,7 @@ from src.server.database.workspace import (
     MOVING_DELETE_REFUSAL,
     SERVER_OWNED_CONFIG_KEYS,
     WorkspaceBusyError,
+    WorkspaceHasBots,
     WorkspaceMovingError,
     complete_workspace_folder_cleanup,
     create_workspace_on_computer,
@@ -40,6 +41,7 @@ from src.server.database.workspace import (
     files_restore_offered,
     get_live_workspace_ids_for_computer,
     get_pending_workspace_folder_cleanups,
+    refuse_if_bots,
     workspace_has_active_work,
     workspace_is_moving,
 )
@@ -480,6 +482,7 @@ class WorkspaceManager(ComputerManager, RemovalMovesMixin):
         on_computer: Optional[str] = None,
         owner_removing: bool = False,
         go_ahead: Optional[Callable[[], Awaitable[None]]] = None,
+        force_bots: bool = False,
     ) -> bool:
         """
         Delete a workspace: the project only, never its machine by itself.
@@ -504,6 +507,8 @@ class WorkspaceManager(ComputerManager, RemovalMovesMixin):
                 retirement this delete ends in is their remove.
             go_ahead: Called once the last backup is done, which can take
                 long; raises to leave the workspace after all.
+            force_bots: Delete the bots living in a shared workspace with
+                it, rather than refuse (``WorkspaceHasBots``).
 
         Returns:
             True if deleted successfully
@@ -540,6 +545,8 @@ class WorkspaceManager(ComputerManager, RemovalMovesMixin):
             # a live run would otherwise have stopped for nothing.
             if await workspace_has_active_work(workspace_id):
                 raise WorkspaceBusyError(ACTIVE_WORK_DELETE_REFUSAL)
+            if not force_bots:
+                await refuse_if_bots(workspace_id)
 
             logger.info(f"Deleting workspace {workspace_id}")
 
@@ -581,6 +588,7 @@ class WorkspaceManager(ComputerManager, RemovalMovesMixin):
                     bound_to=computer_id,
                     keep_folder=keep_folder,
                     retired_bots=retired_bots,
+                    force_bots=force_bots,
                 )
 
                 retired = await self._retire_machine_if_empty(
@@ -622,8 +630,10 @@ class WorkspaceManager(ComputerManager, RemovalMovesMixin):
         if retired_bots:
             # Last: a slow or failed storage call must not hold up or skip
             # the effects above, and a photo left behind is only storage.
+            from src.server.services.bots import memory
             from src.server.services.bots.avatar import drop_removed
 
+            await memory.drop_removed(retired_bots)
             await drop_removed(retired_bots)
 
         return True
@@ -685,6 +695,7 @@ class WorkspaceManager(ComputerManager, RemovalMovesMixin):
         *,
         delete_files: bool = False,
         go_ahead: Optional[Callable[[], Awaitable[None]]] = None,
+        force_bots: bool = False,
     ) -> list[str]:
         """Remove a computer its owner no longer wants, deleting the workspaces
         on it first, and answer the ones deleted.
@@ -701,11 +712,14 @@ class WorkspaceManager(ComputerManager, RemovalMovesMixin):
         raises to stop there: each delete takes a last backup, so what was
         decided when the first began may no longer hold. A delete calls it
         again after that backup.
+        ``force_bots`` deletes the bots living in a shared workspace with it.
 
         Raises:
             ComputerRemovalRefused: nothing was deleted, or something landed
                 on it meanwhile, and ``deleted`` names the workspaces already
                 gone; ``code`` says why.
+            WorkspaceHasBots: bots live in a shared workspace on it, and
+                ``force_bots`` is off.
             ValueError: there is no such computer, or it is already gone.
         """
         computer = await get_computer(computer_id)
@@ -728,7 +742,10 @@ class WorkspaceManager(ComputerManager, RemovalMovesMixin):
                     on_computer=computer_id,
                     owner_removing=True,
                     go_ahead=go_ahead,
+                    force_bots=force_bots,
                 )
+            except WorkspaceHasBots:
+                raise
             except WorkspaceBusyError:
                 # A move or a run that started since the check above.
                 raise ComputerRemovalRefused(Retirement.BUSY, deleted=deleted) from None

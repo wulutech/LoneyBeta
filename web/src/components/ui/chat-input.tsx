@@ -23,11 +23,13 @@ import { cn } from '@/lib/utils';
 import { isChatCard, type WidgetContextSnapshot } from '@/lib/chatContext/contextSnapshot';
 import './chat-input.css';
 import type { TurnModel } from '@/types/chat';
-import type { ComposerDraft, ComposerScope, ComposerSend, ContextPayload, HeldFile, ModelOptions, SlashCommand, ThreadTuning, Workspace } from './chat-input.types';
+import type { ComposerDraft, ComposerScope, ComposerSend, ContextPayload, HeldFile, MentionedFile, ModelOptions, SlashCommand, ThreadTuning, Workspace } from './chat-input.types';
 import { isLargePaste, getModelDisplayName, sideChatPrompt, withGivenBack } from './chat-input.helpers';
-import { isCodexModel, offersPersistent, persistentClosed, resolveEffort } from '@/lib/modelTuning';
+import { useTierAllows } from '@/hooks/useTierAllows';
+import { fastOffPlan, offersFast, offersPersistent, persistentClosed, resolveEffort } from '@/lib/modelTuning';
 import { PERSISTENT } from '@/lib/effortLabels';
-import { ChatInputWidgetDeck, MentionAutocompleteList, SlashCommandList } from './chat-input.parts';
+import { ChatInputWidgetDeck, SlashCommandList } from './chat-input.parts';
+import { MentionList } from './chat-input.mentionList';
 import {
   ComposerAttachments, ComposerChips, DraftTokenLayer, DropOverlay, FilesHoldHint, SendStopButton, ToolbarOverflowMenu, VoiceButton, VoiceOverlay,
 } from './chat-input.composerParts';
@@ -41,7 +43,7 @@ import {
   useToolbarFold, CONTAINER_BORDER, CONTAINER_PX, GROUP_GAP, ICON_BUTTON_W, TOOLBAR_GAP,
 } from './chat-input.useToolbarFold';
 import { useMentions } from './chat-input.useMentions';
-import { useQuoteTokens } from './chat-input.useQuoteTokens';
+import { useDraftTokens } from './chat-input.useDraftTokens';
 import { useSlashCommands } from './chat-input.useSlashCommands';
 import { speechSupported, useVoiceInput } from './chat-input.useVoiceInput';
 import { useFileAttachments } from './chat-input.useFileAttachments';
@@ -49,8 +51,17 @@ import { useComposerDraft } from './chat-input.useDraft';
 import { useTextareaFit } from './chat-input.useTextareaFit';
 import { useDeviceTuningLift } from './chat-input.useDeviceTuningLift';
 import { readSubagentsDefault } from '@/lib/subagentsDefault';
-import { readGivenBack, spellOutQuotes } from './chat-input.quoteTokens';
+import { pastedDraft } from './chat-input.clipboard';
+import { readGivenBack, spellOutMentions, tokensOf } from './chat-input.draftTokens';
 import { formatContextBlock, restoreSideReference, sideChatReferencePrefix } from './chat-input.wire';
+
+const NO_FILES: readonly string[] = [];
+
+/** What the empty box says of `@` where it lists files. */
+const FILES_PLACEHOLDER = {
+  'chat.placeholderDefault': 'chatView:chat.mention.filesPlaceholder',
+  'sharedWorkspace.placeholder': 'chatView:chat.mention.filesPlaceholderShared',
+} as const;
 
 /** A thread that follows Settings for both. */
 const FOLLOWS_SETTINGS = { reasoningEffort: null, fastMode: null } as const;
@@ -115,7 +126,9 @@ export interface ChatInputProps {
    *  place: Tab or Right Arrow writes it there, Escape calls the dismissal. */
   suggestion?: string | null;
   onDismissSuggestion?: () => void;
-  files?: string[];
+  /** The files its turn can read by bare path, which `@` lists for a person
+   *  with `file_mentions` on; null while they load. */
+  files?: readonly string[] | null;
   /** Where the send goes. With `onScopeChange` the toolbar offers the scope
    *  picker. */
   scope?: ComposerScope;
@@ -183,6 +196,9 @@ export interface ChatInputProps {
   tuning?: ThreadTuning;
   onPickReasoningEffort?: ((effort: string | null) => void) | null;
   onPickFastMode?: ((fast: boolean | null) => void) | null;
+  /** No model menu: a thread whose model is not its sender's to pick (a
+   *  workspace bot runs on its editors' choice, and the server drops a pick). */
+  modelHidden?: boolean;
   threadModels?: string[];
   /** The model and level each turn on screen ran, where the server named it. */
   threadTurnModels?: TurnModel[];
@@ -244,7 +260,7 @@ function ChatInput({
   placeholder,
   suggestion = null,
   onDismissSuggestion,
-  files: workspaceFiles = [],
+  files = NO_FILES,
   // Scope picker
   scope,
   onScopeChange = null,
@@ -281,6 +297,7 @@ function ChatInput({
   tuning: hostTuning,
   onPickReasoningEffort = null,
   onPickFastMode = null,
+  modelHidden = false,
   // All models used in this thread (listed under the favorites)
   threadModels: threadModelsProp = [],
   threadTurnModels = NO_TURN_MODELS,
@@ -299,6 +316,7 @@ function ChatInput({
   const isMobile = useIsMobile();
   const { preferences, isLoaded: preferencesRead } = usePreferences();
   const marketWatchEnabled = useFeatureEnabled('market_watch');
+  const mentionsFiles = useFeatureEnabled('file_mentions');
   const otherPref = (preferences as Record<string, Record<string, unknown>> | null)?.other_preference;
   const [message, setMessage] = useState('');
   // Where the message is going: Home for the Chief of Staff, else the
@@ -336,6 +354,7 @@ function ChatInput({
     claudeCodeAllowed: capabilities.claudeCode,
   });
   const { metadata: modelMetadata, payers: modelPayers } = list;
+  const tierAllows = useTierAllows();
   const [ownModel, setOwnModel] = useSeededModel(defaultModel);
   const pillModel = hostModel === undefined ? ownModel : hostModel;
   const sentModel = hostSendModel === undefined ? pillModel : hostSendModel;
@@ -384,7 +403,10 @@ function ChatInput({
       : tuning.reasoningEffort === PERSISTENT
         ? (pillModel && offersPersistent(modelMetadata[pillModel], modelPayers[pillModel]) ? PERSISTENT : settingsEffort)
         : resolveEffort(tuning.reasoningEffort, reasoningEfforts);
-  const resolvedFastMode = tuning.fastMode === undefined ? null : tuning.fastMode ?? settingsFast;
+  // Fast on credits can need a higher plan than the model; short of it the
+  // composer shows the standard speed the server runs.
+  const fastLocked = !!pillModel && fastOffPlan(modelMetadata[pillModel], modelPayers[pillModel], tierAllows);
+  const resolvedFastMode = fastLocked ? false : tuning.fastMode === undefined ? null : tuning.fastMode ?? settingsFast;
   // A composer with no thread behind it hands its picks to the thread its
   // send starts, which keeps them as its own.
   const ownOverrides = useMemo(() => (hostTuning === undefined ? {
@@ -416,7 +438,7 @@ function ChatInput({
     else onPickModel?.(model);
   }, [pillModel, hostModel, setOwnModel, onPickModel]);
 
-  const codexModel = isCodexModel(pillModel ? modelMetadata[pillModel] : undefined);
+  const hasSpeeds = offersFast(pillModel ? modelMetadata[pillModel] : undefined);
 
   // Widget context deck state. Snapshots arrive via ContextBus.attach (when
   // the user clicks "+" on any widget on the page) or via addWidgetSnapshot
@@ -445,11 +467,18 @@ function ChatInput({
     setChatContainer(el);
   }, []);
 
-  // @file mentions and /slash commands — trigger detection, filtering,
+  // @ mentions and /slash commands — trigger detection, filtering,
   // selection and menu keyboard navigation live in these two machines. Both
   // return fresh objects each render, so hooks below depend on the individual
   // (memoized) members rather than the machine itself.
-  const mentions = useMentions({ textareaRef, message, setMessage, workspaceFiles });
+  const mentions = useMentions({
+    textareaRef,
+    message,
+    setMessage,
+    place: { threadId: threadId ?? null, workspaceId: chiefOfStaff ? null : selectedWorkspaceId },
+    files,
+    listsFiles: mentionsFiles,
+  });
   // The workspace context scopes the slash menu: inside a workspace the
   // enabled-skill list is the workspace-effective one (workspace-scoped
   // skills included, its disables applied). The Chief of Staff runs in Home,
@@ -461,26 +490,32 @@ function ChatInput({
   const slash = useSlashCommands({ textareaRef, message, setMessage, sideChatAvailable: !!onSideChat, workspaceId: slashWorkspaceId, skillsAllowed: capabilities.skills });
   const {
     mentionedFiles, setMentionedFiles, pruneRemoved: pruneMentions, detectTrigger: detectMention,
-    close: closeMentions, reset: resetMentions, handleKeyDown: mentionKeyDown, open: mentionsOpen, addMention, removeMention,
+    close: closeMentions, reset: resetMentions, handleKeyDown: mentionKeyDown, open: mentionsOpen, addMention, removeMention, words: mentionWords, bots: ownBots, mayName,
   } = mentions;
   const {
     slashCommands, pruneRemoved: pruneSlash, detectTrigger: detectSlash,
     close: closeSlash, reset: resetSlash, restore: restoreSlash, handleKeyDown: slashKeyDown,
   } = slash;
 
-  // Pills whose /{command} or @mention text was deleted go with it
-  const pruneDraft = useCallback((draft: string) => {
-    pruneSlash(draft);
-    pruneMentions(draft);
-  }, [pruneSlash, pruneMentions]);
-  // The words of the draft that stand for a skill or a file.
+  // Pills whose /{command} or @mention text was deleted go with it, though a
+  // thread's title may read the same.
+  const pruneDraft = useCallback((draft: string, pasted: readonly MentionedFile[] = []) => {
+    const typed = tokensOf([...mentionedFiles, ...pasted]).reduce((text, token) => text.replaceAll(token, ' '), draft);
+    pruneSlash(typed);
+    pruneMentions(typed);
+  }, [mentionedFiles, pruneSlash, pruneMentions]);
+  // The words of the draft that stand for a skill, a file or a bot.
   const draftTokens = useMemo(() => [
     ...slashCommands.map((c) => `/${c.name}`),
-    ...mentionedFiles.filter((f) => f.kind === 'file').map((f) => `@${f.path}`),
-  ], [slashCommands, mentionedFiles]);
+    ...mentionWords,
+  ], [slashCommands, mentionWords]);
   const {
-    heldMentions, quotes, chips, addQuote, handleSelect, handleQuotePress, handleKeyDown: tokenKeyDown, keepWhole,
-  } = useQuoteTokens({ textareaRef, message, setMessage, mentions, draftTokens, pruneDraft });
+    heldMentions, inline, chips, addQuote, handleSelect, handleQuotePress, handleKeyDown: tokenKeyDown, handleCopy, handlePaste: handleDraftPaste, keepWhole,
+  } = useDraftTokens({
+    textareaRef, message, setMessage, mentions, draftTokens,
+    // The word a menu was open for may be gone with what was cut.
+    onEdit: (draft, pasted) => { pruneDraft(draft, pasted); closeMentions(); closeSlash(); },
+  });
 
   // A draft replaces the box's words outright: `giveBack` appends to them,
   // numbering its quotes after those already there.
@@ -505,6 +540,7 @@ function ChatInput({
   const { isListening, toggleListening, stopListening, abandonListening } = useVoiceInput({ message, setMessage, isLoading });
 
   const givenBackBesideRef = useLatestRef(mentionedFiles);
+  const ownBotsRef = useLatestRef(ownBots);
 
   // The handle is built before the send below, so it reaches it through here.
   const sendRef = useRef<() => boolean>(() => false);
@@ -532,7 +568,7 @@ function ChatInput({
       if (ctx.kind !== 'chip') abandonListening();
       switch (ctx.kind) {
         case 'file':
-          // Same behavior as selectFile via @mention
+          // Its `@path` is a word of the draft, beside the mention.
           addMention(ctx);
           setMessage((prev) => {
             if (prev.includes('@' + ctx.path)) return prev;
@@ -583,7 +619,7 @@ function ChatInput({
     },
     giveBack(text, files = [], { mentions = [], commands = [], widgetSnapshots: cards = [], focus = true } = {}) {
       // Through a ref, for what else comes back in the same commit to number against.
-      const back = readGivenBack(text, mentions.map(restoreSideReference), givenBackBesideRef.current);
+      const back = readGivenBack(text, mentions.map(restoreSideReference), givenBackBesideRef.current, { bots: ownBotsRef.current });
       givenBackBesideRef.current = [...givenBackBesideRef.current, ...back.mentions];
       if (back.text) setMessage((prev) => withGivenBack(prev, back.text));
       restoreFiles(files);
@@ -680,14 +716,18 @@ function ChatInput({
     handlePaste(e);
     if (e.defaultPrevented) return;
     const text = e.clipboardData.getData('text/plain');
-    if (!isLargePaste(text)) return;
+    // A copied draft is as long as it reads: a long quote in it is a short token.
+    if (!isLargePaste(pastedDraft(e.clipboardData)?.text ?? text)) {
+      handleDraftPaste(e);
+      return;
+    }
     e.preventDefault();
     addMention({ kind: 'chip', source: 'paste', snippet: text, label: t('context.pastedLines', { count: text.split('\n').length }) });
-  }, [handlePaste, addMention, t]);
+  }, [handlePaste, handleDraftPaste, addMention, t]);
 
   // Detect @ and / triggers on input change
   const handleChange = useCallback((e: React.ChangeEvent<HTMLTextAreaElement>) => {
-    const val = keepWhole(e.target.value, e.target.selectionStart);
+    const val = keepWhole(e);
     setMessage(val);
     const cursorPos = e.target.selectionStart;
 
@@ -721,6 +761,11 @@ function ChatInput({
   // Only over a box with nothing in it at all, and only where a send would
   // start the turn the suggestion is for.
   const suggestionId = useId();
+  // An id each, as a menu stays mounted while it closes and the other opens.
+  const mentionListId = useId();
+  const slashListId = useId();
+  const menuId = mentionsOpen ? mentionListId : slash.open ? slashListId : undefined;
+  const chosenRow = mentionsOpen ? mentions.activeIndex : slash.open && slash.filtered.length > 0 ? slash.activeIndex : -1;
   const offered = suggestion && message === '' && !hasContent && slashCommands.length === 0 && !restoringFiles
     && !disabled && !sendHeld && !isLoading && !isCompacting && !isListening ? suggestion : null;
   const acceptSuggestion = useCallback(() => {
@@ -743,8 +788,8 @@ function ChatInput({
       holdsRef.current = true;
       return null;
     }
-    // Quotes go where they sit among the typed words. Chips' blocks trail.
-    let finalMessage = spellOutQuotes(aside ?? message, quotes);
+    // What has a token goes where it sits among the typed words. Chips' blocks trail.
+    let finalMessage = spellOutMentions(aside ?? message, inline, mayName);
     if (!bareSideChat && chips.length > 0) {
       const blocks = chips.map((f) => formatContextBlock(f, t));
       finalMessage = finalMessage.trimEnd() + '\n' + blocks.join('\n');
@@ -780,7 +825,7 @@ function ChatInput({
     settleAfterSend(textareaRef.current);
     return send;
   }, [canSend, aside, message, effectiveMarketWatch, draftSubagents, takeFiles,
-    heldMentions, quotes, chips, resetMentions, slashCommands, resetSlash,
+    heldMentions, inline, mayName, chips, resetMentions, slashCommands, resetSlash,
     sentModel, sentEffort, resolvedFastMode, ownOverrides, widgetSnapshots, dropDraft, t]);
   const draft = useMemo(() => ({ threadId, message, mentionedFiles, attachedFiles, widgetSnapshots, slashCommands }),
     [threadId, message, mentionedFiles, attachedFiles, widgetSnapshots, slashCommands]);
@@ -858,7 +903,7 @@ function ChatInput({
       return;
     }
 
-    if (e.key === 'Enter' && !mentionsOpen) {
+    if (e.key === 'Enter') {
       // Cmd/Ctrl+Enter inserts a newline at the cursor (browsers suppress this by default)
       if (e.metaKey || e.ctrlKey) {
         e.preventDefault();
@@ -879,7 +924,7 @@ function ChatInput({
         handleSend();
       }
     }
-  }, [slashKeyDown, mentionKeyDown, tokenKeyDown, offered, acceptSuggestion, onDismissSuggestion, mentionsOpen, handleSend, isListening, stopListening, message]);
+  }, [slashKeyDown, mentionKeyDown, tokenKeyDown, offered, acceptSuggestion, onDismissSuggestion, handleSend, isListening, stopListening, message]);
 
   /* --- Progressive toolbar folding ---
    *
@@ -915,8 +960,9 @@ function ChatInput({
     onReasoningEffortChange: handleReasoningEffortChange,
     fastMode: resolvedFastMode,
     onFastModeChange: handleFastModeChange,
+    fastBlocked: fastLocked ? t('chatView:chat.modelSelector.speedFastNeedsPlan') : undefined,
     persistent,
-  }), [resolvedEffort, settingsEffort, handleReasoningEffortChange, resolvedFastMode, handleFastModeChange, persistent]);
+  }), [t, fastLocked, resolvedEffort, settingsEffort, handleReasoningEffortChange, resolvedFastMode, handleFastModeChange, persistent]);
 
   // A compaction just landed counts too: the ring stays, empty, until the
   // next call reports the window it left.
@@ -938,14 +984,14 @@ function ChatInput({
     // The model pill is measured too, but it isn't foldable. Its label joins
     // the key because an authored display_name comes with the models request,
     // which can land after the pill was first measured under the key's label.
-    measureKey: `${pillModel}|${getModelDisplayName(pillModel, modelMetadata)}|${reasoningEfforts.join(',')}|${resolvedEffort}|${codexModel}`,
+    measureKey: `${pillModel}|${getModelDisplayName(pillModel, modelMetadata)}|${reasoningEfforts.join(',')}|${resolvedEffort}|${hasSpeeds}`,
     // Left of the first pill: container border + px-3, the attach button, and
     // the optional ring / chart-capture button (see the action bar below).
     fixedLeft: CONTAINER_BORDER + CONTAINER_PX + ICON_BUTTON_W
       + (ringSlot ? TOOLBAR_GAP + ICON_BUTTON_W : 0)
       + (onCaptureChart ? TOOLBAR_GAP + ICON_BUTTON_W : 0),
-    rightReserve: (widths) => rightGroup(widths.model ?? 0),
-    rightFloor: (widths) => rightGroup(widths.modelFloor ?? 0),
+    rightReserve: (widths) => rightGroup(modelHidden ? 0 : widths.model ?? 0),
+    rightFloor: (widths) => rightGroup(modelHidden ? 0 : widths.modelFloor ?? 0),
   });
   const inlineItems = toolbarItems.filter((i) => fold.inline.has(i.id));
   const foldedItems = toolbarItems.filter((i) => fold.folded.includes(i.id));
@@ -1031,22 +1077,16 @@ function ChatInput({
               their lists the moment they close. */}
           <AnimatePresence>
             {mentionsOpen && (
-              <MentionAutocompleteList
-                key="mentions"
-                listRef={mentions.listRef}
-                files={mentions.filtered}
-                activeIndex={mentions.activeIndex}
-                hasWorkspaceFiles={workspaceFiles.length > 0}
-                onSelect={mentions.selectFile}
-                onHover={mentions.setActiveIndex}
-              />
+              <MentionList key="mentions" listId={mentionListId} {...mentions.list} below={dropdownDirection === 'down'} />
             )}
             {slash.open && (
               <SlashCommandList
                 key="slash"
+                listId={slashListId}
                 listRef={slash.listRef}
                 commands={slash.filtered}
                 activeIndex={slash.activeIndex}
+                below={dropdownDirection === 'down'}
                 onSelect={slash.selectCommand}
                 onHover={slash.setActiveIndex}
               />
@@ -1065,7 +1105,7 @@ function ChatInput({
             <DraftTokenLayer
               text={message}
               tokens={draftTokens}
-              quotes={quotes}
+              mentions={inline}
               layerRef={tokenLayerRef}
               onQuotePress={handleQuotePress}
               onWheel={(e) => { if (textareaRef.current) textareaRef.current.scrollTop += e.deltaY; }}
@@ -1083,6 +1123,8 @@ function ChatInput({
               ref={textareaRef}
               value={message}
               onChange={handleChange}
+              onCopy={handleCopy}
+              onCut={handleCopy}
               onPaste={handleTextareaPaste}
               onKeyDown={handleKeyDown}
               onSelect={handleSelect}
@@ -1098,7 +1140,10 @@ function ChatInput({
               // thread is in and is empty while listening.
               aria-label={t("chatView:chat.composer.messageLabel")}
               aria-describedby={offered ? suggestionId : undefined}
-              placeholder={isListening || offered || chips.length > 0 ? "" : (placeholder ?? t(capabilities.placeholderKey))}
+              aria-autocomplete="list"
+              aria-controls={menuId}
+              aria-activedescendant={chosenRow >= 0 ? `${menuId}-${chosenRow}` : undefined}
+              placeholder={isListening || offered || chips.length > 0 ? "" : (placeholder ?? t(mentionsFiles ? FILES_PLACEHOLDER[capabilities.placeholderKey] : capabilities.placeholderKey))}
               className={`relative font-content w-full bg-transparent border-0 text-(--color-text-primary) ${isMobile ? 'text-base' : 'text-sm'} placeholder:text-(--color-text-tertiary) resize-none overflow-y-auto leading-relaxed block transition-opacity ${isListening ? 'opacity-20' : 'opacity-100'}`}
               rows={minRows}
               disabled={disabled}
@@ -1192,7 +1237,7 @@ function ChatInput({
 
             {/* Right Tools */}
             <div className="flex flex-row items-center min-w-0 gap-1">
-              <ChatInputModelMenu
+              {!modelHidden && <ChatInputModelMenu
                 selectedModel={pillModel}
                 {...list}
                 recent={recentModels}
@@ -1205,7 +1250,7 @@ function ChatInput({
                 levelHidden={fold.levelHidden}
                 notice={notices?.model ?? null}
                 tuning={modelTuning}
-              />
+              />}
               {/* Voice input, when enabled in settings. */}
               {micReserved && (
                 <VoiceButton

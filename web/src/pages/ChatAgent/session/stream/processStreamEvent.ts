@@ -45,6 +45,7 @@ import {
   handleHtmlWidget, handleProvenance, handlePlanBilled, handleCliQueue,
 } from './mainEventHandlers';
 import { eventOrder } from '../eventOrder';
+import { endCalls, pauseOpenCalls } from './openCalls';
 import {
   isSubagentEvent, handleSubagentMessageChunk, handleSubagentToolCallChunks,
   handleSubagentToolCalls, handleSubagentToolCallResult, handleTaskSteeringAccepted,
@@ -65,6 +66,7 @@ import { preapprovedReportBack } from '../../utils/preapprovedCards';
 import { dispatchResultFields } from '../../utils/dispatchResult';
 import { applySideChannelArtifact, applyCommandReport } from './sideChannelArtifact';
 import { stampReplyTurn } from './settledTurn';
+import { readRunTimes, stampRunTimes } from './runTimes';
 import { noteAccountSuspended } from '@/lib/accountSuspension';
 import { applyPlanSnapshot, readPlanSteps } from '../planUpdate';
 import { syncToolCallResult } from '@/lib/jobProgress/store';
@@ -141,6 +143,10 @@ export type StreamEventProcessor = ((event: SSEEvent) => void) & { currentBubble
 
 export const createStreamEventProcessor = (rt: StreamRuntime, deps: StreamRouterDeps, assistantMessageId: string, refs: StreamProcessorRefs, getTaskIdFromEvent: (event: SSEEvent) => string | null, wasInterruptedRef: { current: boolean } | null = null): StreamEventProcessor => {
   const reconnectOrigin = refs.isReconnect === true;
+  // The reader these frames come from. A Stop while the run is still being set
+  // up lets it read on until the server has the cancel, with nobody after it to
+  // end what it puts out.
+  const reader = rt.mainStreamAbortRef?.current;
   const setMessagesForHandlers = rt.setMessages as unknown as (
     updater: (prev: Record<string, unknown>[]) => Record<string, unknown>[]
   ) => void;
@@ -173,6 +179,8 @@ export const createStreamEventProcessor = (rt: StreamRuntime, deps: StreamRouter
   // Whether this stream has carried the run's `metadata`, which the server
   // writes only once the run is with the background executor.
   let metadataSeen = false;
+  // What the server holds this send for (`turn_held`), while it does.
+  let heldFor: string | null = null;
   // Whether the turn shows its failure already, which a later internal signal
   // for it (a second frame, the run's closing outcome) must not show again.
   // After a drop the failure sits on a bubble of the turn's chain
@@ -344,6 +352,8 @@ export const createStreamEventProcessor = (rt: StreamRuntime, deps: StreamRouter
       deps.refreshClaudeCodePlan();
       const settledId = assistantMessageId;
       queueMessagesForHandlers((prev) => stampReplyTurn(prev, settledId, event));
+      const times = readRunTimes(event);
+      if (times) rt.setMessages((prev) => stampRunTimes(prev, { runId: event.run_id, bubbleId: settledId }, times));
       const counted = event.token_totals;
       if (counted) rt.setTokenUsage((prev) => withServerTotals(prev, counted));
       // A frame without the field could not read it, and the stream's end
@@ -402,7 +412,15 @@ export const createStreamEventProcessor = (rt: StreamRuntime, deps: StreamRouter
     // model-switch handoff). `released` ends the wait; the stream's end clears
     // it too, so an error frame in between cannot leave the line up.
     if (eventType === 'turn_held') {
-      rt.setTurnStatus({ turnHeld: event.status === 'held' ? String(event.reason ?? '') : null });
+      const reason = event.status === 'held' ? String(event.reason ?? '') : null;
+      rt.setTurnStatus({ turnHeld: reason });
+      // The server starts the run only once a hold ends, save one to brief the
+      // model, which the run itself waits on: its count starts here with it.
+      if (reason === null && heldFor !== null && heldFor !== 'brief') {
+        const clockFrom = Date.now();
+        rt.setMessages((prev) => updateMessage(prev, assistantMessageId, (m) => ({ ...m, clockFrom })));
+      }
+      heldFor = reason;
       return;
     }
 
@@ -467,15 +485,11 @@ export const createStreamEventProcessor = (rt: StreamRuntime, deps: StreamRouter
           // just finalize. Real segment orders are always positive; any
           // other boundary would drop every segment, wiping the visible turn.
           if (shouldSkipSteeringRollback(effectiveSteeringAtOrder)) {
-            const tp: typeof aMsg.toolCallProcesses = {};
-            for (const [id, val] of Object.entries(aMsg.toolCallProcesses || {})) {
-              tp[id] = val.isInProgress ? { ...val, isInProgress: false, isComplete: true } : val;
-            }
             const rp: typeof aMsg.reasoningProcesses = {};
             for (const [id, val] of Object.entries(aMsg.reasoningProcesses || {})) {
               rp[id] = val.isReasoning ? { ...val, isReasoning: false, reasoningComplete: true } : val;
             }
-            return { ...aMsg, isStreaming: false, toolCallProcesses: tp, reasoningProcesses: rp };
+            return { ...aMsg, isStreaming: false, toolCallProcesses: endCalls(aMsg.toolCallProcesses || {}), reasoningProcesses: rp };
           }
 
           // Keep only segments at or before the steering point. Guard
@@ -509,10 +523,7 @@ export const createStreamEventProcessor = (rt: StreamRuntime, deps: StreamRouter
           };
 
           // Finalize retained processes: mark in-progress as complete
-          const keptToolCalls = filterObj(aMsg.toolCallProcesses, keptToolCallIds);
-          for (const [id, val] of Object.entries(keptToolCalls)) {
-            if (val.isInProgress) keptToolCalls[id] = { ...val, isInProgress: false, isComplete: true };
-          }
+          const keptToolCalls = endCalls(filterObj(aMsg.toolCallProcesses, keptToolCallIds));
           const keptReasoning = filterObj(aMsg.reasoningProcesses, keptReasoningIds);
           for (const [id, val] of Object.entries(keptReasoning)) {
             if (val.isReasoning) keptReasoning[id] = { ...val, isReasoning: false, reasoningComplete: true };
@@ -555,7 +566,11 @@ export const createStreamEventProcessor = (rt: StreamRuntime, deps: StreamRouter
       const newAssistantId = `assistant-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
       rt.setMessages((prev) => {
         const turn = turnOf(prev, steeredId);
-        return withContinuation(prev, { ...createAssistantMessage(newAssistantId, turn), isSteering: true }, turn);
+        const steered = prev.find((m) => m.id === steeredId);
+        const runId = steered?.role === 'assistant' ? steered.replayRunId : undefined;
+        return withContinuation(prev, {
+          ...createAssistantMessage(newAssistantId, turn), isSteering: true, ...(runId && { replayRunId: runId }),
+        }, turn);
       });
 
       // 4. Switch closure & refs to new assistant message
@@ -653,8 +668,14 @@ export const createStreamEventProcessor = (rt: StreamRuntime, deps: StreamRouter
         const toModel = (event.to_model as string) || '';
         const paidBy = typeof event.to_paid_by === 'string' ? event.to_paid_by : undefined;
         const provider = typeof event.to_provider === 'string' ? event.to_provider : undefined;
-        deps.applyModelStatus({ kind: 'fallback', fromModel, toModel, paidBy, provider });
-        deps.applyFallbackSuggestion(event);
+        // A change of speed is still the model the user picked: nothing to
+        // name as answering instead, and no other model to offer.
+        if (event.to_speed) {
+          deps.clearModelStatus();
+        } else {
+          deps.applyModelStatus({ kind: 'fallback', fromModel, toModel, paidBy, provider });
+          deps.applyFallbackSuggestion(event);
+        }
         // Persistent transcript notification — survives reload via the
         // persisted model_fallback replay in loadConversationHistory.
         const order = eventOrder(event, nextCount);
@@ -1159,6 +1180,13 @@ export const createStreamEventProcessor = (rt: StreamRuntime, deps: StreamRouter
         setMessages: setMessagesForHandlers,
         eventId: event._eventId as number,
       });
+      // The stop's own sweep ran before this call was out, and no result will
+      // be read for it.
+      if (reader && rt.mainStreamAbortRef?.current !== reader) {
+        rt.setMessages((prev) => updateMessage(prev, assistantMessageId, (msg) => (
+          msg.role === 'assistant' ? { ...msg, toolCallProcesses: endCalls(msg.toolCallProcesses ?? {}) } : msg
+        )));
+      }
       // Queue new Task tool call IDs for matching with upcoming artifact 'spawned' events
       if (event.tool_calls) {
         for (const tc of event.tool_calls) {
@@ -1254,6 +1282,9 @@ export const createStreamEventProcessor = (rt: StreamRuntime, deps: StreamRouter
       }
     } else if (eventType === 'interrupt') {
       projectLiveInterrupt(rt, event, assistantMessageId, refs);
+      // Here rather than at the stream's end, by when the answer may be in and
+      // its run have calls of its own out.
+      rt.setMessages(pauseOpenCalls);
 
       rt.setIsLoading(false);
       deps.releaseStreamOwnership();

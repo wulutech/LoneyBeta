@@ -5,6 +5,7 @@
  */
 
 import { failAssistantMessage, finalizeAssistantMessage } from '../session/stream/finalizeMessage';
+import { endCalls, endOpenCalls, reopenReplayedCalls } from '../session/stream/openCalls';
 import type React from 'react';
 import { useState, useRef, useEffect, useCallback, useSyncExternalStore } from 'react';
 import { useTranslation } from 'react-i18next';
@@ -54,6 +55,7 @@ import type { HitlResponseBody } from '@/types/api';
 import type { AssistantMessage, UserMessage, ChatMessage } from '@/types/chat';
 import type { ArtifactCommentsShown, ForkDividerEvent } from '@/types/api';
 import type { PreviewData } from './utils/types';
+import { joinDrafts } from '@/components/ui/chat-input.draftTokens';
 import type { ComposerDraft, ReturnedDraft } from '@/components/ui/chat-input.types';
 import { createRecentlySentTracker } from './utils/recentlySentTracker';
 import { onSideChatAccepted, returnedSideDrafts, rewindShared, undoReturnedShares } from './utils/sideChatBookmarks';
@@ -104,6 +106,8 @@ import {
   cleanupAfterStreamEnd as cleanupAfterStreamEndImpl,
   type RecoveryDeps, type ReconnectOptions, type RetryOptions,
 } from '../session/stream/lifecycle';
+import { fetchRunTimes } from '../session/stream/fetchRunTimes';
+import { holdsContent } from '../session/stream/continuedBubbles';
 import { collectRenderedInterruptIds } from './utils/messageFinalizers';
 export { mapToolCallIdToAgentId } from './utils/messageFinalizers';
 
@@ -640,6 +644,9 @@ export function useChatMessages(
     threadIdRef,
     isStreamingRef,
     currentRunIdRef,
+    latestRunEpochRef,
+    showsRun: (runId) => liveMessages.get().some((m) => m.role === 'assistant' && m.replayRunId === runId
+      && (holdsContent(m) || m.completedAt !== undefined || m.completionObservedAt !== undefined)),
     lastRenderedTurnIndexRef,
     historyLoadedKeyRef,
     threadLoadingRef,
@@ -1381,6 +1388,9 @@ export function useChatMessages(
       mainStreamAbortRef.current?.abort();
       mainStreamAbortRef.current = null;
       releaseStreamOwnership();
+      // An aborted reader's own teardown is skipped, so nothing else says the
+      // composer is free on this thread, which may have no run of its own.
+      setIsLoading(false);
     }
 
     // Guard: Only load if we have a workspaceId and a valid threadId (not '__default__')
@@ -1621,6 +1631,9 @@ export function useChatMessages(
         );
       }
 
+      // Counted back from when the status was read, never from the server's
+      // time for the run, which this browser's clock can be minutes from.
+      const clockFrom = typeof status.running_ms === 'number' ? snapshotAtMs - status.running_ms : undefined;
       // The report-back watch attaches its runs on a wake, which can land
       // while this load reads; a second reader would stream the run twice.
       const watchStreamsRun =
@@ -1632,11 +1645,18 @@ export function useChatMessages(
         unresolvedHistoryInterruptRef.current = [];
       }
 
+      // Replay rebuilds a call with no result as over. The newest turn's is
+      // not while a run is out that may answer it, or while it waits on the user.
+      if (status.can_reconnect || historyHasUnresolvedInterruptRef.current) {
+        const paused = !status.can_reconnect;
+        setMessages((prev) => reopenReplayedCalls(prev, paused));
+      }
+
       if (historyHasUnresolvedInterruptRef.current && status.can_reconnect) {
         // Workflow is active → interrupt was answered, reconnect will deliver resolution
         console.log('[Reconnect] Unresolved interrupt from history, reconnecting to get resolution events');
         historyHasUnresolvedInterruptRef.current = false;
-        await reconnectToStream({ activeTasks: status.active_tasks || [], runId: status.run_id ?? null, resetCursor: true, snapshotAtMs });
+        await reconnectToStream({ activeTasks: status.active_tasks || [], runId: status.run_id ?? null, resetCursor: true, snapshotAtMs, clockFrom });
         unresolvedHistoryInterruptRef.current = [];
       } else if (historyHasUnresolvedInterruptRef.current && !status.can_reconnect) {
         // Workflow genuinely paused → make interrupt(s) interactive
@@ -1667,7 +1687,7 @@ export function useChatMessages(
         historyHasUnresolvedInterruptRef.current = false;
       } else if (status.can_reconnect && !watchStreamsRun) {
         console.log('[Reconnect] Workflow status:', status.status, 'can_reconnect:', status.can_reconnect, 'active_tasks:', status.active_tasks);
-        await reconnectToStream({ activeTasks: status.active_tasks || [], runId: status.run_id ?? null, resetCursor: true, snapshotAtMs });
+        await reconnectToStream({ activeTasks: status.active_tasks || [], runId: status.run_id ?? null, resetCursor: true, snapshotAtMs, clockFrom });
       } else if ((status.active_tasks || []).some((t) => !isSettledTask(t))) {
         // Main workflow completed, or the report-back watch streams it, but
         // subagent tasks still running; this load's cleanup detached the mux.
@@ -1869,12 +1889,8 @@ export function useChatMessages(
       const msgs = [...taskRefs.messages];
       for (let i = msgs.length - 1; i >= 0; i--) {
         if (msgs[i].role === 'assistant' && msgs[i].isStreaming) {
-          const tcp = (msgs[i].toolCallProcesses as Record<string, Record<string, unknown>>) || {};
-          const tp: Record<string, Record<string, unknown>> = {};
-          for (const [id, val] of Object.entries(tcp)) {
-            tp[id] = val.isInProgress ? { ...val, isInProgress: false, isComplete: true } : val;
-          }
-          msgs[i] = { ...withoutPending(msgs[i]), isStreaming: false, stopped: true, toolCallProcesses: tp };
+          const calls = (msgs[i].toolCallProcesses as Record<string, Record<string, unknown>>) || {};
+          msgs[i] = { ...withoutPending(msgs[i]), isStreaming: false, stopped: true, toolCallProcesses: endCalls(calls) };
           break;
         }
       }
@@ -2000,6 +2016,9 @@ export function useChatMessages(
       if (!outcome || outcome.state === 'another_run_active') {
         toast({ description: t('chatView:chat.stopFailed'), variant: 'destructive' });
       }
+      // This tab closed the stream before the run ended, so the end it showed
+      // is its own; the server's takes its place once the run settles.
+      if (outcome) void fetchRunTimes(runtime, tid, { runId: stoppedRunId, bubbleId: finalId });
       giveBackStoppedSteers(outcome?.returned_steers ?? [], unsent, atStop);
       // The aborted reader never hears the run_end that rereads the plan.
       refreshClaudeCodePlan();
@@ -2029,7 +2048,7 @@ export function useChatMessages(
     const transcript = liveMessages.get();
     const keyOf = (m: ChatMessage) => (m as { requestKey?: string }).requestKey;
     const drop = new Set<string>(unsent.map((u) => u.steerId));
-    const texts: string[] = [];
+    const parts: (string | ComposerDraft)[] = [];
     const seen = new Set<string>();
     const returnedKeys = new Set<string>();
     const restore: HeldSteer[] = [];
@@ -2071,20 +2090,19 @@ export function useChatMessages(
     for (const steer of restore) {
       const restored = steer.request_key && chips?.get(steer.request_key);
       if (restored) drafts.push(restored);
-      const text = restored ? restored.text : steer.content;
-      if (text) texts.push(text);
+      parts.push(restored || steer.content);
     }
     // One that never went comes back as the composer held it, its pills and
     // files with its text; one sent without that, as the text that went.
     for (const u of unsent) {
       const draft = u.modelOptions?.draft;
       if (draft) drafts.push(draft);
-      const text = draft?.text ?? u.message;
-      if (text) texts.push(text);
+      parts.push(draft ?? u.message);
     }
     if (drop.size > 0) setMessages((prev) => prev.filter((m) => !drop.has(m.id as string)));
     // One handoff preserves the order of plain and chip-bearing steers.
-    if (!drafts.length && texts.length) giveBackSteering(texts.join('\n'));
+    const plain = drafts.length ? '' : joinDrafts(parts).text;
+    if (plain) giveBackSteering(plain);
     // The box's draft has its files, but not a picture its host sent beside them.
     const files = unsent.flatMap((u) => [
       ...(u.modelOptions?.draft ? [] : stagedFilesOf(u.additionalContext, u.attachmentMeta)),
@@ -2096,9 +2114,9 @@ export function useChatMessages(
     ];
     if (drafts.length > 0 || files.length > 0 || cards.length > 0) {
       setReturnedDraft((prev) => ({
-        text: [prev?.text, ...(drafts.length ? texts : [])].filter(Boolean).join('\n'),
+        // Joined to what an earlier stop gave back too, whose tokens may read as these.
+        ...joinDrafts([...(prev ? [prev] : []), ...(drafts.length ? parts : [])]),
         files: [...(prev?.files ?? []), ...drafts.flatMap((d) => d.files), ...files],
-        mentions: [...(prev?.mentions ?? []), ...drafts.flatMap((d) => d.mentions)],
         commands: [...(prev?.commands ?? []), ...drafts.flatMap((d) => d.commands)],
         widgetSnapshots: cards.length > 0 ? [...(prev?.widgetSnapshots ?? []), ...cards] : prev?.widgetSnapshots,
       }));
@@ -2145,6 +2163,7 @@ export function useChatMessages(
     if (failure.reread === 'rules') rereadRules(queryClient);
     else if (failure.reread === 'preferences') void queryClient.invalidateQueries({ queryKey: queryKeys.user.preferences() });
     else if (failure.reread === 'claude_code') refreshClaudeCode();
+    else if (failure.reread === 'thread' && threadId) void queryClient.invalidateQueries({ queryKey: queryKeys.threads.detail(threadId) });
     if (failure.holdsDraft) requestThreadReload();
     return failure;
   };
@@ -3070,8 +3089,24 @@ export function useChatMessages(
     const processStreamFrame = createStreamEventProcessor(runtime, streamRouterDeps, assistantMessageId, refs, getTaskIdFromEvent, wasInterruptedRef);
     // Once the stream is open, a refusal arrives as a frame.
     let refusalFrame: SSEEvent | null = null;
+    let refused = false;
     const processEvent = (event: SSEEvent) => {
       if (isStaleForkRefusal(event)) refusalFrame = event;
+      if (!admitted && !isSubagentEvent(event)) {
+        // The run is named by its metadata, or by a failure that came after it
+        // started. An error that names none refused the answer, which stands
+        // to be given again. Settled here rather than in the `finally` because
+        // this is the first moment "Resumed" is true, and the wait is visible
+        // on the card.
+        const ended = event.event === 'error' || event.event === 'retry';
+        if (event.event === 'metadata' || (ended && typeof event.run_id === 'string')) {
+          admitted = true;
+          settleResume(true);
+          // Stopped while the run was still being set up: the stop's own sweep
+          // ran before the calls it answers were out again.
+          if (wasStoppedRef.current) setMessages(endOpenCalls);
+        } else if (event.event === 'error') refused = true;
+      }
       processStreamFrame(event);
     };
 
@@ -3100,11 +3135,6 @@ export function useChatMessages(
         onRunIdResolved: (runId) => {
           requestKeys.settle(requestKey, 'accepted');
           currentRunIdRef.current = runId;
-          // The backend opened a run, so the resume was admitted. Settled here
-          // rather than left to the `finally` because this is the first moment
-          // "Resumed" is true, and the wait is visible on the card.
-          admitted = true;
-          settleResume(true);
         },
         signal: abortController.signal,
         requestKey,
@@ -3118,6 +3148,7 @@ export function useChatMessages(
         if (backgroundReconnectRef.current && !wasStoppedRef.current) {
           backgroundReconnectRef.current = false;
           wasDisconnected = true;
+          if (!refused) admitted = true;
           attemptReconnectAfterDisconnect(assistantMessageId);
         }
         return;
@@ -3139,8 +3170,9 @@ export function useChatMessages(
       if ((result?.disconnected || refs.retryNotice?.recovery === 'resend') && !notice) {
         console.log('[HITL] Stream disconnected, attempting reconnect');
         wasDisconnected = true;
-        // A dropped link, not a refusal: the run is live and reconnect owns it.
-        admitted = true;
+        // A dropped link is no refusal: reconnect finds the run, or reloads a
+        // thread whose pause still waits.
+        if (!refused) admitted = true;
         attemptReconnectAfterDisconnect(assistantMessageId);
         return;
       }
@@ -3153,7 +3185,7 @@ export function useChatMessages(
         );
         markTranscriptPersisted();
       }
-      admitted = true;
+      if (!refused) admitted = true;
     } catch (err: unknown) {
       if ((err as Error)?.name === 'AbortError' || wasStoppedRef.current) {
         return;
@@ -3207,7 +3239,8 @@ export function useChatMessages(
       if (mainStreamAbortRef.current === abortController) {
         mainStreamAbortRef.current = null;
       }
-      if (!wasDisconnected && !wasInterruptedRef.current && !wasStoppedRef.current) {
+      // An aborted stream's teardown is owned elsewhere, as for a send.
+      if (!wasDisconnected && !wasInterruptedRef.current && !wasStoppedRef.current && !abortController.signal.aborted) {
         cleanupAfterStreamEnd();
       }
       // NOTE: an `assistant-hitl-*` bubble that finalizes empty (content landed
@@ -3422,6 +3455,8 @@ export function useChatMessages(
     const reopensHidden = plainSend && rerunsHidden;
     const assistantMessage: AssistantMessage = {
       ...createAssistantMessage(assistantMessageId, turnIndex),
+      // The message above can be an hour old: this run counts from here.
+      clockFrom: Date.now(),
       ...(rerunsHidden ? { hiddenOpener: true } : {}),
     };
     if (rerunsHidden) holdHiddenOpenerRetry(assistantMessageId, request.additionalContext);
@@ -3700,7 +3735,8 @@ export function useChatMessages(
       if (mainStreamAbortRef.current === abortController) {
         mainStreamAbortRef.current = null;
       }
-      if (!wasDisconnected && !wasInterruptedRef.current && !wasStoppedRef.current) {
+      // An aborted stream's teardown is owned elsewhere, as for a send.
+      if (!wasDisconnected && !wasInterruptedRef.current && !wasStoppedRef.current && !abortController.signal.aborted) {
         const finalId = currentMessageRef.current || assistantMessageId;
         setMessages((prev) =>
           // Literal, not the ref: the guard above already read it, and React
@@ -3914,7 +3950,7 @@ export function useChatMessages(
     const assistantId = `assistant-${Date.now()}`;
     setMessages((prev) => [
       ...prev.slice(0, truncateIndex),
-      createAssistantMessage(assistantId, turnIndex),
+      { ...createAssistantMessage(assistantId, turnIndex), clockFrom: Date.now() },
     ]);
 
     const turnsData = await getTurnCheckpoints();

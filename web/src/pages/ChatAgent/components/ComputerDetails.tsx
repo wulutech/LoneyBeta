@@ -1,9 +1,8 @@
 /** Shared by the Settings page and the in-chat computer dialog. */
-import { lazy, Suspense, useEffect, useId, useRef, useState, type ReactNode } from 'react';
+import { useEffect, useId, useRef, useState, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
-import { AppWindow, Blocks, BookOpen, ChevronLeft, ChevronRight, Cpu, Ellipsis, HardDrive, Network, Pencil, PackageSearch, SquareTerminal, Terminal, type LucideIcon } from 'lucide-react';
+import { AppWindow, ChevronLeft, ChevronRight, Cpu, Ellipsis, HardDrive, Network, Pencil, PackageSearch, SquareTerminal, Terminal, type LucideIcon } from 'lucide-react';
 
-import { withCopy } from '@/i18n';
 import { Button } from '@/components/ui/button';
 import { SettingsGroup } from '@/pages/Settings/components/SettingsLayout';
 import '@/pages/Settings/Settings.css';
@@ -18,6 +17,7 @@ import type { Computer } from '@/types/api';
 
 import { useBrowserHere } from '../hooks/useBrowserHere';
 import { useComputerProviders, useComputerStorage } from '../hooks/useComputers';
+import type { DetailsFocus } from '../hooks/computerPanelStore';
 import type { ThisMac } from '../hooks/useRemoteControl';
 import { CLAUDE_CODE_CONNECTION } from '@/lib/claudeCode';
 import { MachineArt } from './machineArt/MachineArt';
@@ -27,8 +27,9 @@ import { useUpgradingRuntime } from '../hooks/useComputerRuntime';
 import { SystemDependencies } from './SystemDependencies';
 import { RuntimeOptions } from './RuntimeOptions';
 import { RuntimeHealth } from './RuntimeHealth';
+import { startFailureView } from './startFailure';
 import { RuntimeUpdateNote } from './RuntimeUpdateNote';
-import { PackageManager, RefreshTools, WorkspaceStats } from './WorkspaceControls';
+import { PackageManager, WorkspaceStats } from './WorkspaceControls';
 import { RuntimeSetting } from './RuntimeChoice';
 import { BrowserQualitySetting } from './BrowserQualitySetting';
 import { BrowserSigninsSetting } from './BrowserSigninsSetting';
@@ -37,6 +38,7 @@ import {
   homeEligibility,
   isComputerPreparing,
   isComputerStatusTransitional,
+  ownMachineOffline,
   statusIsConnection,
 } from '../utils/computerStatus';
 import { DiskBar, DiskUsageText, diskLevelColor } from './computerDiskUi';
@@ -61,9 +63,6 @@ import {
 } from './computerParts';
 import { railOrdinal } from './computerRailState';
 
-const McpTab = lazy(withCopy(async () => ({ default: (await import('./mcp/McpTab')).McpTab }), ['mcp', 'plugins', 'vault']));
-const SkillsTab = lazy(withCopy(async () => ({ default: (await import('./SkillsTab')).SkillsTab }), ['mcp', 'plugins']));
-
 type Translate = ReturnType<typeof useTranslation>['t'];
 
 interface ComputerDetailsProps {
@@ -74,13 +73,13 @@ interface ComputerDetailsProps {
   onBack: () => void;
   /** A direct opening names its origin in place of the computer rail. */
   backLabel?: string;
-  /** Only workspace entry points can configure this workspace's tools. */
+  /** The workspace it was opened from, whose packages and usage it can show. */
   workspaceId?: string;
   thisMac: ThisMac | null;
   showProvider: boolean;
   actions: MachineActions;
-  /** A setting to land on in place of the way back. */
-  focus?: 'keepAwake';
+  /** What it opens on, in place of the overview. */
+  focus?: DetailsFocus;
 }
 
 /** Brings a setting drawn under `root` into view and focus; false where it is not drawn. */
@@ -121,7 +120,7 @@ function ComputerDetails({ computer, index, total, onBack, backLabel, workspaceI
   const [checkFrom, setCheckFrom] = useState<DetailPage>('overview');
   const parent = page === 'check' ? checkFrom : 'overview';
   const rootRef = useRef<HTMLDivElement>(null);
-  const initialFocus = useRef(focus);
+  const initialFocus = useRef(focus === 'keepAwake' ? focus : undefined);
   const previous = useRef<DetailPage>('overview');
   const overview = page === 'overview';
   const machine = computer.kind === 'local' ? localMachine(computer) : computer.ssh;
@@ -132,7 +131,10 @@ function ComputerDetails({ computer, index, total, onBack, backLabel, workspaceI
   const upgrading = useUpgradingRuntime(computer.computer_id);
   const workspace = workspaceId && computer.status === 'running' && !upgrading
     ? { id: computer.computer_id, workspaceId } : null;
-  const canCheck = !upgrading && profile && ['running', 'error', 'stopped'].includes(computer.status);
+  // Its checks run on the machine, so one that is away offers none.
+  const away = ownMachineOffline(computer) || !!thisMac?.trouble;
+  const remedy = startFailureView(computer)?.remedy;
+  const canCheck = !upgrading && !away && profile && ['running', 'error', 'stopped'].includes(computer.status);
   const browserPage = page === 'browser' && browserHere && computer.status === 'running';
   const quality = useBrowserQuality(browserHere ? computer : null);
   const summary = [
@@ -141,8 +143,6 @@ function ComputerDetails({ computer, index, total, onBack, backLabel, workspaceI
   ].filter(Boolean).join(' · ');
   const labels = {
     overview: computer.name,
-    mcp: t('computers:computer.page.mcp'),
-    skills: t('computers:computer.page.skills'),
     manage: t('computers:computer.page.manage'),
     runtime: t('computer.ssh.runtime'),
     dependencies: t('computers:computer.dependencies.title'),
@@ -214,21 +214,21 @@ function ComputerDetails({ computer, index, total, onBack, backLabel, workspaceI
             </div>
             <PowerButton computer={computer} actions={actions} />
           </header>
-          <ComputerNotes computer={computer} thisMac={thisMac} variant="overview" prepareHintId={prepareHintId}
-            onKeepAwake={() => {
-              initialFocus.current = 'keepAwake';
-              setPage('connection');
-            }} />
-          <StartFailureAction computer={computer} actions={actions} />
+          {/* A fix sits beside what it fixes, in the panel the installation check takes once connected. */}
+          <div className={remedy ? 'computer-remedy' : 'contents'}>
+            <div className="min-w-0">
+              <ComputerNotes computer={computer} thisMac={thisMac} variant={remedy ? 'panel' : 'overview'} prepareHintId={prepareHintId}
+                onKeepAwake={() => {
+                  initialFocus.current = 'keepAwake';
+                  setPage('connection');
+                }}
+                onSeeWhy={() => setPage('connection')} />
+            </div>
+            <StartFailureAction computer={computer} actions={actions} />
+          </div>
         </>
       ) : <h2 className="computer-page-title">{labels[page]}</h2>}
 
-      {workspace && page === 'mcp' && <RefreshTools {...workspace} />}
-      {workspaceId && (page === 'mcp' || page === 'skills') && (
-        <Suspense fallback={<Loader size={16} />}>
-          {page === 'mcp' ? <McpTab workspaceId={workspaceId} /> : <SkillsTab workspaceId={workspaceId} />}
-        </Suspense>
-      )}
       {page === 'dependencies' && (
         canInspectSystem
           ? <SystemDependencies id={computer.computer_id} />
@@ -277,12 +277,6 @@ function ComputerDetails({ computer, index, total, onBack, backLabel, workspaceI
               : t('computers:computer.disk.unknown'))}
             {row('system', Cpu, summary || system)}
           </SettingsGroup>
-          {workspaceId && (
-            <SettingsGroup title={t('thread.workspace')}>
-              {row('mcp', Blocks, null)}
-              {row('skills', BookOpen, null)}
-            </SettingsGroup>
-          )}
         </div>
       )}
 
@@ -400,7 +394,7 @@ function ComputerDetails({ computer, index, total, onBack, backLabel, workspaceI
   );
 }
 
-type DetailPage = 'overview' | 'manage' | 'runtime' | 'dependencies' | 'browser' | 'claude' | 'storage' | 'connection' | 'system' | 'check' | 'mcp' | 'skills';
+type DetailPage = 'overview' | 'manage' | 'runtime' | 'dependencies' | 'browser' | 'claude' | 'storage' | 'connection' | 'system' | 'check';
 
 function DetailRow({ icon: Icon, label, value, target, onOpen }: {
   icon: LucideIcon; label: string; value: ReactNode; target: DetailPage; onOpen: (page: DetailPage) => void;

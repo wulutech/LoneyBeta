@@ -10,7 +10,7 @@ import type { CommentUi } from '../viewers/html/comments/useCommentUi';
 import { CommentStoreContext, type CommentStore } from '../viewers/html/comments/commentStore';
 import { BrowserViewer } from '../viewers/BrowserViewer';
 import { StoreTab } from './StoreTab';
-import { PACK_TAB_BODIES } from './tabKinds';
+import { PACK_TAB_BODIES } from '@/lib/packTabs';
 import { FileViewer, type FileViewerProps } from './FileViewer';
 import { EmptyTab } from './EmptyTab';
 import { DeferredRunsStatus } from '../chatView/DeferredRunsStatus';
@@ -102,6 +102,7 @@ export function ActiveTabBody({
           tab={activeTab}
           onOpenFile={onOpenFile}
           onOpenSubagentTask={onOpenSubagentTask}
+          active={active}
         />
       );
     case 'memory':
@@ -218,11 +219,12 @@ function DriveTabBody({ tab, tabs, active }: { tab: Extract<FileTab, { kind: 'dr
 }
 
 /** A call's result, following its live record: a running call's result shows as it lands. */
-function ToolTabBody({ transcript, tab, onOpenFile, onOpenSubagentTask }: {
+function ToolTabBody({ transcript, tab, onOpenFile, onOpenSubagentTask, active }: {
   transcript: TranscriptReader | null;
   tab: Extract<FileTab, { kind: 'tool' }>;
   onOpenFile: OpenFileHandler | null;
   onOpenSubagentTask: ((info: SubagentInfo) => void) | null;
+  active: boolean;
 }): React.ReactNode {
   const { t } = useTranslation();
   const toolCallProcess = useTranscriptRead(transcript, (reader) => reader.toolCall(tab.toolCallId, tab.agentId));
@@ -248,6 +250,7 @@ function ToolTabBody({ transcript, tab, onOpenFile, onOpenSubagentTask }: {
         toolCallProcess={toolCallProcess}
         onOpenFile={onOpenFile ?? undefined}
         onOpenSubagentTask={onOpenSubagentTask ?? undefined}
+        active={active}
       />
     </Suspense>
   );

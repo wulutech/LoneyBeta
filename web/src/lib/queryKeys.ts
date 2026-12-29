@@ -2,6 +2,7 @@ import type { QueryMeta } from '@tanstack/react-query';
 import type { SearchKind, SearchPreviewTarget } from '@/api/search';
 import type { DriveMemoQuery } from '@/types/drive';
 import type { ArtifactKind } from '@/types/artifacts';
+import type { CommandOutputSource } from '@/types/commands';
 import { targetKeyPart } from '@/lib/artifactKind';
 
 /** Ends the key of a workspace page that leaves out the person's bots' work. */
@@ -90,6 +91,26 @@ export const queryKeys = {
     options: () => [...queryKeys.bots.all, 'options'],
     /** A bot's saves, as a mutation key (`useUpdateBot`, `useUploadBotPhoto`). */
     save: (botId: string) => [...queryKeys.bots.all, 'save', botId],
+  },
+  // The workspace bots of the viewer's shared workspaces
+  // (`/api/v1/workspace-bots`).
+  workspaceBots: {
+    all:    ['workspaceBots'],
+    list:   () => [...queryKeys.workspaceBots.all, 'list'],
+    /** A workspace bot's memory file. */
+    memory: (botId: string) => [...queryKeys.workspaceBots.all, 'memory', botId],
+    /** Every bot's calls feed, for an event that names no bot. */
+    allCalls: () => [...queryKeys.workspaceBots.all, 'calls'],
+    /** The calls to one bot the viewer may see. */
+    calls:  (botId: string) => [...queryKeys.workspaceBots.allCalls(), botId],
+    /** A workspace bot's saves, as a mutation key. */
+    save:   (botId: string) => [...queryKeys.workspaceBots.all, 'save', botId],
+  },
+  // What a bot keeps for itself, a person's bot's or a workspace's. Not under
+  // `bots` or `workspaceBots`: it goes along when the bot moves.
+  botMemory: {
+    all: ['botMemory'],
+    one: (botId: string) => [...queryKeys.botMemory.all, botId],
   },
   // The thread a handle resolves to (`/threads/by-handle/{handle}`), by the
   // handle lowercased. Not under `threads`: a handle keeps naming its thread,
@@ -258,9 +279,9 @@ export const queryKeys = {
   // must never mint a new command under the one the user is running.
   sshPairings: {
     all:    ['ssh-pairings'],
-    // One per computer it reconnects, and one for a new machine, so a create
-    // and a reconnect never show each other's command.
-    mint:   (computerId?: string | null) => [...queryKeys.sshPairings.all, 'mint', computerId ?? 'new'],
+    // One per computer it reconnects, one for a new machine and one for this
+    // PC, so none ever shows another's command or failure.
+    mint:   (of: string) => [...queryKeys.sshPairings.all, 'mint', of],
     status: (token: string) => [...queryKeys.sshPairings.all, 'status', token],
   },
   // Read from the desktop shell, not the server: what this Mac's own helper
@@ -340,6 +361,10 @@ export const queryKeys = {
     // The commands that outlasted their tool's wait and ran on in the
     // background. Under the prefix for the same reason as the wakeups.
     commands:    (threadId: string) => [...queryKeys.threads.all, 'commands', threadId],
+    // What a command has printed, read while the call showing it is open.
+    // `nth` tells later calls given the same id apart, in one open panel.
+    commandOutput: (threadId: string, source: CommandOutputSource | null, nth: number) =>
+      [...queryKeys.threads.all, 'commandOutput', threadId, source, nth],
     // The live progress of every job the server follows in the thread, read
     // while a turn or command runs. Under the prefix for the same reason.
     progress:    (threadId: string) => [...queryKeys.threads.all, 'progress', threadId],
@@ -349,6 +374,10 @@ export const queryKeys = {
     // What the thread has used and what it cost, read by the composer's bar
     // and reread as each turn settles.
     usage:       (threadId: string) => [...queryKeys.threads.all, 'usage', threadId],
+    // All a bot has used, which its own conversation shows. Any turn that
+    // settles may be one of its threads', so the lifecycle feed rereads it.
+    botUsageAll: () => [...queryKeys.threads.all, 'botUsage'],
+    botUsage:    (botId: string) => [...queryKeys.threads.botUsageAll(), botId],
     // Batched dispatch-liveness read for a turn's hand-off cards: their threads,
     // the hand-offs' own runs, and the steers of those steered into a run
     // already going. The base key targets every id-set variant for
@@ -450,6 +479,7 @@ export const queryKeys = {
       [...queryKeys.chartReplay.all, 'feed', workspaceId, source, ref],
     tape: (symbol: string, interval: string, chartTz: string | null, start: number, end: number, priceTreatment: string | null) =>
       [...queryKeys.chartReplay.all, 'tape', symbol, interval, chartTz, start, end, priceTreatment],
+    closes: (symbol: string) => [...queryKeys.chartReplay.all, 'closes', symbol],
   },
   // The brokerage connectors this build ships. Deliberately its own family
   // rather than a child of `mcp`: it is static and user-independent, so the
@@ -589,7 +619,8 @@ export const queryKeys = {
     // The bots in it (`/shared-workspaces/{id}/bots`), and under it those
     // that can be called in one of its chats (`?thread_id=`), so reading the
     // workspace's again reads its chats' too.
-    bots:    (wsId: string) => [...queryKeys.sharedWorkspaces.all, 'bots', wsId],
+    allBots: () => [...queryKeys.sharedWorkspaces.all, 'bots'],
+    bots:    (wsId: string) => [...queryKeys.sharedWorkspaces.allBots(), wsId],
     botsIn:  (wsId: string, threadId: string) => [...queryKeys.sharedWorkspaces.bots(wsId), 'thread', threadId],
   },
   // A group chat's messages (`/threads/{id}/posts`), written live by the feed's
@@ -679,8 +710,11 @@ export const queryKeys = {
   },
   insights: {
     all:         ['insights'],
+    // Today's briefs, in one language. `todays` is every language's.
+    todays:      () => [...queryKeys.insights.all, 'today'],
+    today:       (language: string) => [...queryKeys.insights.todays(), language],
     // Today's market-wide brief, as markdown for the agent.
-    marketBrief: () => [...queryKeys.insights.all, 'market-brief'],
+    marketBrief: (language: string) => [...queryKeys.insights.all, 'market-brief', language],
   },
   // The user's watchlists themselves (id, name), for picking one. What is on
   // the default list is read under `['watchlistData']` (packs/finance/hooks/membershipQueries).
